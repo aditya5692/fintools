@@ -28,7 +28,7 @@ COPY backend/prisma/ ./prisma/
 RUN npm install
 
 COPY backend/ ./
-RUN npm run build
+RUN chmod -R +x ./node_modules/.bin && npm run build
 
 # Stage 3: Prepare the final production image
 FROM node:20
