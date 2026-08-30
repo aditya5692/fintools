@@ -20,7 +20,7 @@ RUN flutter pub get
 RUN flutter build web --release
 
 # Stage 2: Build the Node Backend
-FROM node:20-alpine AS node-builder
+FROM node:20 AS node-builder
 WORKDIR /app/backend
 COPY backend/package*.json ./
 # Include prisma folder early for generation
@@ -31,7 +31,7 @@ COPY backend/ ./
 RUN npm run build
 
 # Stage 3: Prepare the final production image
-FROM node:20-alpine
+FROM node:20
 WORKDIR /app
 
 # Copy the backend code and dependencies
