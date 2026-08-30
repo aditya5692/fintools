@@ -11,6 +11,7 @@ RUN git clone https://github.com/flutter/flutter.git -b stable /usr/local/flutte
 
 # Set flutter path
 ENV PATH="/usr/local/flutter/bin:/usr/local/flutter/bin/cache/dart-sdk/bin:${PATH}"
+ENV TAR_OPTIONS="--no-same-owner"
 
 # Copy the frontend code and build it
 WORKDIR /app/frontend
