@@ -1,0 +1,36 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Flutter: Lease SaaS UI",
+            "request": "launch",
+            "type": "dart",
+            "cwd": "${workspaceFolder}/frontend",
+            "program": "${workspaceFolder}/frontend/lib/main.dart",
+            "args": [
+                "-d",
+                "chrome"
+            ]
+        },
+        {
+            "name": "Backend: Fastify Server",
+            "type": "node",
+            "request": "launch",
+            "cwd": "${workspaceFolder}/backend",
+            "runtimeExecutable": "npx",
+            "runtimeArgs": [
+                "tsx",
+                "src/server.ts"
+            ]
+        }
+    ],
+    "compounds": [
+        {
+            "name": "Run Full Stack (UI + API)",
+            "configurations": [
+                "Backend: Fastify Server",
+                "Flutter: Lease SaaS UI"
+            ]
+        }
+    ]
+}

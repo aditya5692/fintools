@@ -1,0 +1,14 @@
+Analyzing lease_contracts...
+
+  error - presentation\pages\lease_contracts_page.dart:241:7 - Undefined class 'FilePickerResult'. Try changing the name to the name of an existing class, or creating a class with the name 'FilePickerResult'. - undefined_class
+  error - presentation\pages\lease_contracts_page.dart:241:51 - The getter 'platform' isn't defined for the type 'FilePicker'. Try importing the library that defines 'platform', correcting the name to the name of an existing getter, or defining a getter or field named 'platform'. - undefined_getter
+   info - presentation\pages\lease_contracts_page.dart:209:28 - Don't use 'BuildContext's across async gaps. Try rewriting the code to not use the 'BuildContext', or guard the use with a 'mounted' check. - use_build_context_synchronously
+   info - presentation\pages\lease_contracts_page.dart:216:28 - Don't use 'BuildContext's across async gaps. Try rewriting the code to not use the 'BuildContext', or guard the use with a 'mounted' check. - use_build_context_synchronously
+   info - presentation\pages\lease_contracts_page.dart:263:34 - Don't use 'BuildContext's across async gaps. Try rewriting the code to not use the 'BuildContext', or guard the use with a 'mounted' check. - use_build_context_synchronously
+   info - presentation\pages\lease_contracts_page.dart:345:32 - Don't use 'BuildContext's across async gaps. Try rewriting the code to not use the 'BuildContext', or guard the use with a 'mounted' check. - use_build_context_synchronously
+   info - presentation\pages\lease_contracts_page.dart:354:28 - Don't use 'BuildContext's across async gaps. Try rewriting the code to not use the 'BuildContext', or guard the use with a 'mounted' check. - use_build_context_synchronously
+   info - presentation\pages\lease_contracts_page.dart:1263:25 - Use interpolation to compose strings and values. Try using string interpolation to build the composite string. - prefer_interpolation_to_compose_strings
+   info - presentation\pages\lease_contracts_page.dart:1476:19 - Use interpolation to compose strings and values. Try using string interpolation to build the composite string. - prefer_interpolation_to_compose_strings
+   info - presentation\pages\lease_contracts_page.dart:1802:11 - 'value' is deprecated and shouldn't be used. Use initialValue instead. This will set the initial value for the form field. This feature was deprecated after v3.33.0-1.0.pre. Try replacing the use of the deprecated member with the replacement. - deprecated_member_use
+
+10 issues found.

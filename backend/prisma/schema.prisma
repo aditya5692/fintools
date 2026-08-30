@@ -1,0 +1,127 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Tenant {
+  id               String         @id @default(uuid())
+  name             String
+  subscriptionTier String         @default("BASIC") // BASIC, PRO, ENTERPRISE
+  maxLeases        Int            @default(1)
+  status           String         @default("ACTIVE")
+  createdAt        DateTime       @default(now())
+  
+  users            User[]
+  subscriptions    Subscription[]
+  leases           Lease[]
+}
+
+model User {
+  id        String  @id @default(uuid())
+  tenantId  String
+  role      String  @default("VIEWER") // SUPERADMIN, ADMIN, AUDITOR, VIEWER
+  ssoId     String?
+  email     String  @unique
+  
+  tenant    Tenant  @relation(fields: [tenantId], references: [id])
+}
+
+model Subscription {
+  id        String   @id @default(uuid())
+  tenantId  String
+  planTier  String
+  mrr       Decimal  @db.Decimal(19, 4)
+  startDate DateTime
+  endDate   DateTime
+  
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+}
+
+model Lease {
+  id                  String   @id @default(uuid())
+  tenantId            String
+  contractReference   String
+  currency            String   @default("USD")
+  status              String   @default("DRAFT") // DRAFT, ACTIVE, MODIFIED, TERMINATED
+  initialDiscountRate Decimal  @db.Decimal(7, 4)
+  commencementDate    DateTime
+  endDate             DateTime
+  
+  // Extended contract fields
+  securityDeposit     Decimal? @db.Decimal(19, 4)
+  scope               String   @default("PROPERTY") // PROPERTY, VEHICLE, EQUIPMENT, OTHER
+  paymentFrequency    String   @default("MONTHLY")  // MONTHLY, QUARTERLY, SEMI_ANNUAL, ANNUAL
+  extensionMonths     Int?
+  initialDirectCosts  Decimal? @db.Decimal(19, 4)
+  leaseIncentives     Decimal? @db.Decimal(19, 4)
+  restorationCosts    Decimal? @db.Decimal(19, 4)
+  transitionApproach  String?  // MODIFIED_RETROSPECTIVE, FULL_RETROSPECTIVE
+  transitionDate      DateTime?
+  
+  tenant              Tenant            @relation(fields: [tenantId], references: [id])
+  events              LeaseEvent[]
+  transitions         TransitionRecord[]
+}
+
+model LeaseEvent {
+  id                  String   @id @default(uuid())
+  leaseId             String
+  eventType           String   // INITIAL_RECOGNITION, MODIFICATION, IMPAIRMENT, TERMINATION
+  effectiveDate       DateTime
+  revisedDiscountRate Decimal? @db.Decimal(7, 4)
+  oldLiabilityBalance Decimal? @db.Decimal(19, 4)
+  newLiabilityBalance Decimal? @db.Decimal(19, 4)
+  rouAdjustment       Decimal? @db.Decimal(19, 4)
+  isScenario          Boolean  @default(false)
+  recordedAt          DateTime @default(now())
+
+  lease               Lease    @relation(fields: [leaseId], references: [id])
+  cashFlows           CashFlowInput[]
+  schedules           AmortizationSchedule[]
+}
+
+model CashFlowInput {
+  id           String     @id @default(uuid())
+  leaseEventId String
+  paymentDate  DateTime
+  amount       Decimal    @db.Decimal(19, 4)
+  paymentType  String     // BASE_RENT, VARIABLE_INDEX, INCENTIVE
+  
+  event        LeaseEvent @relation(fields: [leaseEventId], references: [id])
+}
+
+model AmortizationSchedule {
+  id                   String     @id @default(uuid())
+  leaseEventId         String
+  periodStart          DateTime
+  periodEnd            DateTime
+  openingLiability     Decimal    @db.Decimal(19, 4)
+  payment              Decimal    @db.Decimal(19, 4)
+  interestExpense      Decimal    @db.Decimal(19, 4)
+  principalReduction   Decimal    @db.Decimal(19, 4)
+  closingLiability     Decimal    @db.Decimal(19, 4)
+  openingRou           Decimal    @db.Decimal(19, 4)
+  depreciationExpense  Decimal    @db.Decimal(19, 4)
+  closingRou           Decimal    @db.Decimal(19, 4)
+  exchangeDifference   Decimal?   @db.Decimal(19, 4)
+  isActive             Boolean    @default(true)
+
+  event                LeaseEvent @relation(fields: [leaseEventId], references: [id])
+}
+
+model TransitionRecord {
+  id                      String   @id @default(uuid())
+  leaseId                 String
+  approach                String   // MODIFIED_RETROSPECTIVE, FULL_RETROSPECTIVE
+  transitionDate          DateTime
+  computedLiability       Decimal  @db.Decimal(19, 4)
+  computedRouAsset        Decimal  @db.Decimal(19, 4)
+  retainedEarningsAdjust  Decimal  @db.Decimal(19, 4)
+  createdAt               DateTime @default(now())
+  
+  lease                   Lease    @relation(fields: [leaseId], references: [id])
+}
