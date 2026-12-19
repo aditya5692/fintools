@@ -1,5 +1,7 @@
-/// Rich lease contract model — supersedes the old LeaseRecord.
-/// Contains all fields needed for contract management, amortisation, reporting, and transitions.
+/// Full Ind AS 116 / IFRS 16 Lease Contract Model.
+/// Preserves immutable Day-1 recognition figures (`initialLiability`, `initialROU`),
+/// supports escalations, exemptions, Ind AS 109 deposits, Ind AS 37 restoration,
+/// GL journals, Maker-Checker approval, and JSON serialization for persistence.
 class LeaseContractModel {
   final String id;
   final String title;
@@ -12,24 +14,50 @@ class LeaseContractModel {
   final DateTime? commencementDate;
   final DateTime? endDate;
 
-  // Extended fields
+  // Extended Ind AS 116 / IFRS 16 fields
   final String scope; // PROPERTY, VEHICLE, EQUIPMENT, OTHER
   final String paymentFrequency; // MONTHLY, QUARTERLY, SEMI_ANNUAL, ANNUAL
   final double securityDeposit;
+  final double? securityDepositRate;
   final int extensionMonths;
+  final bool extensionReasonablyCertain;
   final double initialDirectCosts;
+  final double prepaidLeasePayments;
   final double leaseIncentives;
   final double restorationCosts;
+  final double? restorationDiscountRate;
   final String status; // DRAFT, ACTIVE, MODIFIED, TERMINATED
+  final String approvalStatus; // DRAFT, PENDING_REVIEW, APPROVED, LOCKED
   final String currency;
   final String? location;
   final String? vendor;
   final String? lessee;
 
-  // New: Asset-specific details
+  // Escalations, Components & Indian Tax
+  final int rentFreePeriods;
+  final double escalationRate;
+  final int escalationFrequencyMonths;
+  final double nonLeaseComponent;
+  final bool combineNonLeaseComponents;
+  final double nonRecoverableGstRate;
+  final double recoverableGstRate;
+  final double tdsRate194I;
+
+  // Options & Exemptions (Ind AS 116.5–8, 27, 32)
+  final double purchaseOptionPrice;
+  final bool purchaseOptionReasonablyCertain;
+  final bool ownershipTransfers;
+  final int? usefulLifeMonths;
+  final double residualValueGuarantee;
+  final bool applyShortTermExemption;
+  final bool applyLowValueExemption;
+  final bool isExempt;
+  final String exemptionType; // NONE, SHORT_TERM, LOW_VALUE
+
+  // Asset-specific details
   final Map<String, dynamic> assetDetails;
 
-  // New: Payment timing & IBR type
+  // Payment timing & IBR type
   final String paymentTiming; // END, BEGINNING, MID, CUSTOM
   final int? paymentDayOfMonth; // 1-28 when CUSTOM
   final String ibrType; // ANNUALISED, PERIOD_SPECIFIC
@@ -40,8 +68,11 @@ class LeaseContractModel {
   final double? terminationGainLoss;
   final List<Map<String, dynamic>>? terminationJournalEntries;
 
-  // Schedule
+  // Schedules & GL Vouchers
   final List<Map<String, dynamic>> schedule;
+  final List<Map<String, dynamic>> securityDepositSchedule;
+  final List<Map<String, dynamic>> restorationSchedule;
+  final Map<String, dynamic>? journals;
 
   // Modification history
   final List<LeaseModificationRecord> modificationHistory;
@@ -60,15 +91,37 @@ class LeaseContractModel {
     this.scope = 'PROPERTY',
     this.paymentFrequency = 'MONTHLY',
     this.securityDeposit = 0,
+    this.securityDepositRate,
     this.extensionMonths = 0,
+    this.extensionReasonablyCertain = false,
     this.initialDirectCosts = 0,
+    this.prepaidLeasePayments = 0,
     this.leaseIncentives = 0,
     this.restorationCosts = 0,
+    this.restorationDiscountRate,
     this.status = 'ACTIVE',
-    this.currency = '₹',
+    this.approvalStatus = 'PENDING_REVIEW',
+    this.currency = 'INR',
     this.location,
     this.vendor,
     this.lessee,
+    this.rentFreePeriods = 0,
+    this.escalationRate = 0,
+    this.escalationFrequencyMonths = 12,
+    this.nonLeaseComponent = 0,
+    this.combineNonLeaseComponents = false,
+    this.nonRecoverableGstRate = 0,
+    this.recoverableGstRate = 0,
+    this.tdsRate194I = 0,
+    this.purchaseOptionPrice = 0,
+    this.purchaseOptionReasonablyCertain = false,
+    this.ownershipTransfers = false,
+    this.usefulLifeMonths,
+    this.residualValueGuarantee = 0,
+    this.applyShortTermExemption = false,
+    this.applyLowValueExemption = false,
+    this.isExempt = false,
+    this.exemptionType = 'NONE',
     this.assetDetails = const {},
     this.paymentTiming = 'END',
     this.paymentDayOfMonth,
@@ -78,11 +131,24 @@ class LeaseContractModel {
     this.terminationGainLoss,
     this.terminationJournalEntries,
     required this.schedule,
+    this.securityDepositSchedule = const [],
+    this.restorationSchedule = const [],
+    this.journals,
     this.modificationHistory = const [],
   }) : id = id ?? _generateId(title);
 
+  static int _idCounter = 0;
+
   static String _generateId(String title) {
-    return 'LSE-${title.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '').substring(0, (title.length > 6 ? 6 : title.length)).toUpperCase()}-${DateTime.now().millisecondsSinceEpoch.toString().substring(8)}';
+    final cleaned = title.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '');
+    final prefix = cleaned.isEmpty
+        ? 'LEASE'
+        : cleaned
+              .substring(0, cleaned.length > 6 ? 6 : cleaned.length)
+              .toUpperCase();
+    final ts = DateTime.now().microsecondsSinceEpoch.toString();
+    _idCounter += 1;
+    return 'LSE-$prefix-${ts.substring(ts.length - 6)}-$_idCounter';
   }
 
   LeaseContractModel copyWith({
@@ -99,15 +165,37 @@ class LeaseContractModel {
     String? scope,
     String? paymentFrequency,
     double? securityDeposit,
+    double? securityDepositRate,
     int? extensionMonths,
+    bool? extensionReasonablyCertain,
     double? initialDirectCosts,
+    double? prepaidLeasePayments,
     double? leaseIncentives,
     double? restorationCosts,
+    double? restorationDiscountRate,
     String? status,
+    String? approvalStatus,
     String? currency,
     String? location,
     String? vendor,
     String? lessee,
+    int? rentFreePeriods,
+    double? escalationRate,
+    int? escalationFrequencyMonths,
+    double? nonLeaseComponent,
+    bool? combineNonLeaseComponents,
+    double? nonRecoverableGstRate,
+    double? recoverableGstRate,
+    double? tdsRate194I,
+    double? purchaseOptionPrice,
+    bool? purchaseOptionReasonablyCertain,
+    bool? ownershipTransfers,
+    int? usefulLifeMonths,
+    double? residualValueGuarantee,
+    bool? applyShortTermExemption,
+    bool? applyLowValueExemption,
+    bool? isExempt,
+    String? exemptionType,
     Map<String, dynamic>? assetDetails,
     String? paymentTiming,
     int? paymentDayOfMonth,
@@ -117,6 +205,9 @@ class LeaseContractModel {
     double? terminationGainLoss,
     List<Map<String, dynamic>>? terminationJournalEntries,
     List<Map<String, dynamic>>? schedule,
+    List<Map<String, dynamic>>? securityDepositSchedule,
+    List<Map<String, dynamic>>? restorationSchedule,
+    Map<String, dynamic>? journals,
     List<LeaseModificationRecord>? modificationHistory,
   }) {
     return LeaseContractModel(
@@ -133,15 +224,47 @@ class LeaseContractModel {
       scope: scope ?? this.scope,
       paymentFrequency: paymentFrequency ?? this.paymentFrequency,
       securityDeposit: securityDeposit ?? this.securityDeposit,
+      securityDepositRate: securityDepositRate ?? this.securityDepositRate,
       extensionMonths: extensionMonths ?? this.extensionMonths,
+      extensionReasonablyCertain:
+          extensionReasonablyCertain ?? this.extensionReasonablyCertain,
       initialDirectCosts: initialDirectCosts ?? this.initialDirectCosts,
+      prepaidLeasePayments: prepaidLeasePayments ?? this.prepaidLeasePayments,
       leaseIncentives: leaseIncentives ?? this.leaseIncentives,
       restorationCosts: restorationCosts ?? this.restorationCosts,
+      restorationDiscountRate:
+          restorationDiscountRate ?? this.restorationDiscountRate,
       status: status ?? this.status,
+      approvalStatus: approvalStatus ?? this.approvalStatus,
       currency: currency ?? this.currency,
       location: location ?? this.location,
       vendor: vendor ?? this.vendor,
       lessee: lessee ?? this.lessee,
+      rentFreePeriods: rentFreePeriods ?? this.rentFreePeriods,
+      escalationRate: escalationRate ?? this.escalationRate,
+      escalationFrequencyMonths:
+          escalationFrequencyMonths ?? this.escalationFrequencyMonths,
+      nonLeaseComponent: nonLeaseComponent ?? this.nonLeaseComponent,
+      combineNonLeaseComponents:
+          combineNonLeaseComponents ?? this.combineNonLeaseComponents,
+      nonRecoverableGstRate:
+          nonRecoverableGstRate ?? this.nonRecoverableGstRate,
+      recoverableGstRate: recoverableGstRate ?? this.recoverableGstRate,
+      tdsRate194I: tdsRate194I ?? this.tdsRate194I,
+      purchaseOptionPrice: purchaseOptionPrice ?? this.purchaseOptionPrice,
+      purchaseOptionReasonablyCertain:
+          purchaseOptionReasonablyCertain ??
+          this.purchaseOptionReasonablyCertain,
+      ownershipTransfers: ownershipTransfers ?? this.ownershipTransfers,
+      usefulLifeMonths: usefulLifeMonths ?? this.usefulLifeMonths,
+      residualValueGuarantee:
+          residualValueGuarantee ?? this.residualValueGuarantee,
+      applyShortTermExemption:
+          applyShortTermExemption ?? this.applyShortTermExemption,
+      applyLowValueExemption:
+          applyLowValueExemption ?? this.applyLowValueExemption,
+      isExempt: isExempt ?? this.isExempt,
+      exemptionType: exemptionType ?? this.exemptionType,
       assetDetails: assetDetails ?? this.assetDetails,
       paymentTiming: paymentTiming ?? this.paymentTiming,
       paymentDayOfMonth: paymentDayOfMonth ?? this.paymentDayOfMonth,
@@ -152,14 +275,20 @@ class LeaseContractModel {
       terminationJournalEntries:
           terminationJournalEntries ?? this.terminationJournalEntries,
       schedule: schedule ?? this.schedule,
+      securityDepositSchedule:
+          securityDepositSchedule ?? this.securityDepositSchedule,
+      restorationSchedule: restorationSchedule ?? this.restorationSchedule,
+      journals: journals ?? this.journals,
       modificationHistory: modificationHistory ?? this.modificationHistory,
     );
   }
 
-  /// Converts to a map for API payload
+  /// Converts to a map for Reporting / Portfolio Export APIs
   Map<String, dynamic> toApiMap() => {
     'id': id,
     'title': title,
+    'scope': scope,
+    'status': status,
     'termMonths': termMonths,
     'monthlyPayment': monthlyPayment,
     'discountRate': discountRate,
@@ -172,10 +301,155 @@ class LeaseContractModel {
     'vendor': vendor,
     'securityDeposit': securityDeposit,
     'initialDirectCosts': initialDirectCosts,
+    'prepaidLeasePayments': prepaidLeasePayments,
     'leaseIncentives': leaseIncentives,
     'restorationCosts': restorationCosts,
+    'isExempt': isExempt,
+    'exemptionType': exemptionType,
     'schedule': schedule,
   };
+
+  /// Full JSON serialization for durable persistence (localStorage / DB sync)
+  Map<String, dynamic> toJson() => {
+    ...toApiMap(),
+    'contractReference': contractReference,
+    'endDate': endDate?.toIso8601String(),
+    'securityDepositRate': securityDepositRate,
+    'extensionMonths': extensionMonths,
+    'extensionReasonablyCertain': extensionReasonablyCertain,
+    'restorationDiscountRate': restorationDiscountRate,
+    'approvalStatus': approvalStatus,
+    'currency': currency,
+    'location': location,
+    'lessee': lessee,
+    'rentFreePeriods': rentFreePeriods,
+    'escalationRate': escalationRate,
+    'escalationFrequencyMonths': escalationFrequencyMonths,
+    'nonLeaseComponent': nonLeaseComponent,
+    'combineNonLeaseComponents': combineNonLeaseComponents,
+    'nonRecoverableGstRate': nonRecoverableGstRate,
+    'recoverableGstRate': recoverableGstRate,
+    'tdsRate194I': tdsRate194I,
+    'purchaseOptionPrice': purchaseOptionPrice,
+    'purchaseOptionReasonablyCertain': purchaseOptionReasonablyCertain,
+    'ownershipTransfers': ownershipTransfers,
+    'usefulLifeMonths': usefulLifeMonths,
+    'residualValueGuarantee': residualValueGuarantee,
+    'applyShortTermExemption': applyShortTermExemption,
+    'applyLowValueExemption': applyLowValueExemption,
+    'assetDetails': assetDetails,
+    'paymentDayOfMonth': paymentDayOfMonth,
+    'terminationDate': terminationDate?.toIso8601String(),
+    'terminationReason': terminationReason,
+    'terminationGainLoss': terminationGainLoss,
+    'terminationJournalEntries': terminationJournalEntries,
+    'securityDepositSchedule': securityDepositSchedule,
+    'restorationSchedule': restorationSchedule,
+    'journals': journals,
+    'modificationHistory': modificationHistory.map((m) => m.toJson()).toList(),
+  };
+
+  factory LeaseContractModel.fromJson(Map<String, dynamic> j) {
+    return LeaseContractModel(
+      id: j['id']?.toString(),
+      title: j['title']?.toString() ?? 'Untitled Lease',
+      contractReference: j['contractReference']?.toString() ?? '',
+      termMonths: ((j['termMonths'] as num?) ?? 36).toInt(),
+      monthlyPayment: ((j['monthlyPayment'] as num?) ?? 0).toDouble(),
+      discountRate: ((j['discountRate'] as num?) ?? 5).toDouble(),
+      initialLiability: ((j['initialLiability'] as num?) ?? 0).toDouble(),
+      initialROU: ((j['initialROU'] as num?) ?? 0).toDouble(),
+      commencementDate: j['commencementDate'] != null
+          ? DateTime.tryParse(j['commencementDate'].toString())
+          : null,
+      endDate: j['endDate'] != null
+          ? DateTime.tryParse(j['endDate'].toString())
+          : null,
+      scope: j['scope']?.toString() ?? 'PROPERTY',
+      paymentFrequency: j['paymentFrequency']?.toString() ?? 'MONTHLY',
+      securityDeposit: ((j['securityDeposit'] as num?) ?? 0).toDouble(),
+      securityDepositRate: (j['securityDepositRate'] as num?)?.toDouble(),
+      extensionMonths: ((j['extensionMonths'] as num?) ?? 0).toInt(),
+      extensionReasonablyCertain: j['extensionReasonablyCertain'] == true,
+      initialDirectCosts: ((j['initialDirectCosts'] as num?) ?? 0).toDouble(),
+      prepaidLeasePayments:
+          ((j['prepaidLeasePayments'] as num?) ?? 0).toDouble(),
+      leaseIncentives: ((j['leaseIncentives'] as num?) ?? 0).toDouble(),
+      restorationCosts: ((j['restorationCosts'] as num?) ?? 0).toDouble(),
+      restorationDiscountRate:
+          (j['restorationDiscountRate'] as num?)?.toDouble(),
+      status: j['status']?.toString() ?? 'ACTIVE',
+      approvalStatus: j['approvalStatus']?.toString() ?? 'PENDING_REVIEW',
+      currency: j['currency']?.toString() ?? 'INR',
+      location: j['location']?.toString(),
+      vendor: j['vendor']?.toString(),
+      lessee: j['lessee']?.toString(),
+      rentFreePeriods: ((j['rentFreePeriods'] as num?) ?? 0).toInt(),
+      escalationRate: ((j['escalationRate'] as num?) ?? 0).toDouble(),
+      escalationFrequencyMonths:
+          ((j['escalationFrequencyMonths'] as num?) ?? 12).toInt(),
+      nonLeaseComponent: ((j['nonLeaseComponent'] as num?) ?? 0).toDouble(),
+      combineNonLeaseComponents: j['combineNonLeaseComponents'] == true,
+      nonRecoverableGstRate:
+          ((j['nonRecoverableGstRate'] as num?) ?? 0).toDouble(),
+      recoverableGstRate: ((j['recoverableGstRate'] as num?) ?? 0).toDouble(),
+      tdsRate194I: ((j['tdsRate194I'] as num?) ?? 0).toDouble(),
+      purchaseOptionPrice: ((j['purchaseOptionPrice'] as num?) ?? 0).toDouble(),
+      purchaseOptionReasonablyCertain:
+          j['purchaseOptionReasonablyCertain'] == true,
+      ownershipTransfers: j['ownershipTransfers'] == true,
+      usefulLifeMonths: (j['usefulLifeMonths'] as num?)?.toInt(),
+      residualValueGuarantee:
+          ((j['residualValueGuarantee'] as num?) ?? 0).toDouble(),
+      applyShortTermExemption: j['applyShortTermExemption'] == true,
+      applyLowValueExemption: j['applyLowValueExemption'] == true,
+      isExempt: j['isExempt'] == true,
+      exemptionType: j['exemptionType']?.toString() ?? 'NONE',
+      assetDetails: j['assetDetails'] is Map
+          ? Map<String, dynamic>.from(j['assetDetails'] as Map)
+          : const {},
+      paymentTiming: j['paymentTiming']?.toString() ?? 'END',
+      paymentDayOfMonth: (j['paymentDayOfMonth'] as num?)?.toInt(),
+      ibrType: j['ibrType']?.toString() ?? 'ANNUALISED',
+      terminationDate: j['terminationDate'] != null
+          ? DateTime.tryParse(j['terminationDate'].toString())
+          : null,
+      terminationReason: j['terminationReason']?.toString(),
+      terminationGainLoss: (j['terminationGainLoss'] as num?)?.toDouble(),
+      terminationJournalEntries: j['terminationJournalEntries'] is List
+          ? (j['terminationJournalEntries'] as List)
+                .map((e) => Map<String, dynamic>.from(e as Map))
+                .toList()
+          : null,
+      schedule: j['schedule'] is List
+          ? (j['schedule'] as List)
+                .map((e) => Map<String, dynamic>.from(e as Map))
+                .toList()
+          : [],
+      securityDepositSchedule: j['securityDepositSchedule'] is List
+          ? (j['securityDepositSchedule'] as List)
+                .map((e) => Map<String, dynamic>.from(e as Map))
+                .toList()
+          : const [],
+      restorationSchedule: j['restorationSchedule'] is List
+          ? (j['restorationSchedule'] as List)
+                .map((e) => Map<String, dynamic>.from(e as Map))
+                .toList()
+          : const [],
+      journals: j['journals'] is Map
+          ? Map<String, dynamic>.from(j['journals'] as Map)
+          : null,
+      modificationHistory: j['modificationHistory'] is List
+          ? (j['modificationHistory'] as List)
+                .map(
+                  (e) => LeaseModificationRecord.fromJson(
+                    Map<String, dynamic>.from(e as Map),
+                  ),
+                )
+                .toList()
+          : const [],
+    );
+  }
 }
 
 class LeaseModificationRecord {
@@ -198,4 +472,30 @@ class LeaseModificationRecord {
     required this.newIBR,
     this.reason = '',
   });
+
+  Map<String, dynamic> toJson() => {
+    'effectiveDate': effectiveDate.toIso8601String(),
+    'effectivePeriod': effectivePeriod,
+    'previousLiability': previousLiability,
+    'newLiability': newLiability,
+    'rouAdjustment': rouAdjustment,
+    'previousIBR': previousIBR,
+    'newIBR': newIBR,
+    'reason': reason,
+  };
+
+  factory LeaseModificationRecord.fromJson(Map<String, dynamic> j) {
+    return LeaseModificationRecord(
+      effectiveDate:
+          DateTime.tryParse(j['effectiveDate']?.toString() ?? '') ??
+          DateTime.now(),
+      effectivePeriod: ((j['effectivePeriod'] as num?) ?? 2).toInt(),
+      previousLiability: ((j['previousLiability'] as num?) ?? 0).toDouble(),
+      newLiability: ((j['newLiability'] as num?) ?? 0).toDouble(),
+      rouAdjustment: ((j['rouAdjustment'] as num?) ?? 0).toDouble(),
+      previousIBR: ((j['previousIBR'] as num?) ?? 0).toDouble(),
+      newIBR: ((j['newIBR'] as num?) ?? 0).toDouble(),
+      reason: j['reason']?.toString() ?? '',
+    );
+  }
 }

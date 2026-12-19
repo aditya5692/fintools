@@ -2,17 +2,55 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
+import '../../../../core/widgets/responsive_widgets.dart';
+import '../../../../core/providers/notifications_provider.dart';
+import '../../../audit/data/audit_service.dart';
 import '../../../lease_contracts/data/lease_contract_model.dart';
+import '../../../lease_contracts/data/lease_api_service.dart';
 import '../../../lease_contracts/providers/lease_contracts_provider.dart';
+import '../widgets/bulk_adoption_panel.dart';
+import '../widgets/bulk_migration_panel.dart';
 
 class TransitionsPage extends ConsumerStatefulWidget {
-  const TransitionsPage({super.key});
+  final String? initialApproach;
+  const TransitionsPage({super.key, this.initialApproach});
   @override
   ConsumerState<TransitionsPage> createState() => _TransitionsPageState();
 }
 
 class _TransitionsPageState extends ConsumerState<TransitionsPage> {
-  String _approach = 'MODIFIED_RETROSPECTIVE';
+  String _approach = 'MODIFIED_RETROSPECTIVE_C8B2';
+
+  static String _approachFromQuery(String? q) {
+    switch (q) {
+      case 'c8b1':
+        return 'MODIFIED_RETROSPECTIVE_C8B1';
+      case 'full':
+        return 'FULL_RETROSPECTIVE';
+      case 'cutover':
+        return 'MID_STREAM_CUTOVER';
+      case 'c8b2':
+      default:
+        return 'MODIFIED_RETROSPECTIVE_C8B2';
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _approach = _approachFromQuery(widget.initialApproach);
+  }
+
+  @override
+  void didUpdateWidget(covariant TransitionsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialApproach != oldWidget.initialApproach) {
+      setState(() {
+        _approach = _approachFromQuery(widget.initialApproach);
+        _result = null;
+      });
+    }
+  }
   final _transDateCtrl = TextEditingController(text: '2026-04-01');
   final _origStartCtrl = TextEditingController(text: '2023-04-01');
   final _rentCtrl = TextEditingController(text: '50000');
@@ -23,9 +61,12 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
   final _directCostsCtrl = TextEditingController(text: '0');
   final _incentivesCtrl = TextEditingController(text: '0');
   final _restorationCtrl = TextEditingController(text: '0');
+  final _carryingLiabCtrl = TextEditingController(text: '1000000');
+  final _carryingRouCtrl = TextEditingController(text: '950000');
 
   Map<String, dynamic>? _result;
   bool _isComputing = false;
+  bool _bulkMigrationMode = true;
 
   Future<void> _compute() async {
     setState(() => _isComputing = true);
@@ -44,9 +85,26 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
           'fullCashFlows': payments,
           'originalIBR': ibr,
         };
+      } else if (_approach == 'MODIFIED_RETROSPECTIVE_C8B1') {
+        payload = {
+          'approach': 'MODIFIED_RETROSPECTIVE_C8B1',
+          'originalStartDate': _origStartCtrl.text.trim(),
+          'transitionDate': _transDateCtrl.text.trim(),
+          'fullCashFlows': payments,
+          'ibr': ibr,
+        };
+      } else if (_approach == 'MID_STREAM_CUTOVER') {
+        payload = {
+          'approach': 'MID_STREAM_CUTOVER',
+          'transitionDate': _transDateCtrl.text.trim(),
+          'carryingLiability': double.tryParse(_carryingLiabCtrl.text) ?? 0,
+          'carryingRou': double.tryParse(_carryingRouCtrl.text) ?? 0,
+          'remainingPayments': payments,
+          'originalIBR': ibr,
+        };
       } else {
         payload = {
-          'approach': 'MODIFIED_RETROSPECTIVE',
+          'approach': _approach,
           'transitionDate': _transDateCtrl.text.trim(),
           'remainingPayments': payments,
           'ibr': ibr,
@@ -58,16 +116,34 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
         };
       }
 
-      final uri = Uri.parse('http://127.0.0.1:3000/api/leases/transition');
+      final uri = Uri.parse('${LeaseApiService.baseUrl}/transition');
+      final headers = await LeaseApiService.authHeaders();
       final response = await http.post(
         uri,
-        headers: {'Content-Type': 'application/json'},
+        headers: headers,
         body: jsonEncode(payload),
       );
 
       if (response.statusCode == 200) {
         final body = jsonDecode(response.body) as Map<String, dynamic>;
         setState(() => _result = body['data'] as Map<String, dynamic>?);
+        final meta = _pageMeta();
+        final q = widget.initialApproach ?? 'c8b2';
+        ref.read(notificationsProvider.notifier).notify(
+          title: 'Transition Calculation Ready',
+          message:
+              '${meta.$1} computed as of ${_transDateCtrl.text.trim()}. Review opening journals or add to portfolio.',
+          category: NotificationCategory.reports,
+          severity: NotificationSeverity.success,
+          actionRoute: '/transitions?approach=$q',
+          actionLabel: 'View transition',
+        );
+        ref.read(auditServiceProvider).logEvent(
+          action: 'Transition Calculated',
+          module: 'Migration',
+          details:
+              'Computed ${meta.$1} as of ${_transDateCtrl.text.trim()} (Rent ${_rentCtrl.text}, Term ${_termCtrl.text}m, IBR ${_ibrCtrl.text}%).',
+        );
       } else {
         throw Exception('Transition error: ${response.body}');
       }
@@ -85,7 +161,10 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
   }
 
   void _addToPortfolio() {
-    if (_result == null || _titleCtrl.text.trim().isEmpty) return;
+    if (_result == null) return;
+    final titleText = _titleCtrl.text.trim().isEmpty
+        ? 'Migrated Lease (${_transDateCtrl.text.trim()})'
+        : _titleCtrl.text.trim();
     final r = _result!;
     final term = int.tryParse(_termCtrl.text) ?? 36;
     final rent = double.tryParse(_rentCtrl.text) ?? 50000;
@@ -95,7 +174,7 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
         .toList();
 
     final contract = LeaseContractModel(
-      title: _titleCtrl.text.trim(),
+      title: titleText,
       termMonths: term,
       monthlyPayment: rent,
       discountRate: ibr,
@@ -110,152 +189,172 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('${contract.title} added to portfolio'),
+        content: Text('${contract.title} added to your Lease Portfolio'),
         backgroundColor: const Color(0xFF10B981),
       ),
     );
   }
 
+  (String, String) _pageMeta() {
+    switch (_approach) {
+      case 'MID_STREAM_CUTOVER':
+        return (
+          'Migrate from Excel / Other Software',
+          'Carry forward your last audited Lease Liability and ROU Asset balances into Fintools prospectively without redoing prior periods.',
+        );
+      case 'MODIFIED_RETROSPECTIVE_C8B1':
+        return (
+          'First-Time Adoption — Retrospective ROU (C8(b)(i))',
+          'Measure ROU Asset as if Ind AS 116 / IFRS 16 always applied (using transition-date IBR) and record the opening difference to Retained Earnings.',
+        );
+      case 'FULL_RETROSPECTIVE':
+        return (
+          'Full Retrospective Adoption (Para C3)',
+          'Recompute the lease from its original start date at original historical IBR and restate prior comparative financial statements.',
+        );
+      default:
+        return (
+          'First-Time Adoption — Simple (C8(b)(ii))',
+          'Measure Lease Liability at PV of remaining payments using transition-date IBR and set ROU Asset equal to Liability (± prepaid/accrued rent), with zero Retained Earnings hit.',
+        );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final meta = _pageMeta();
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(32),
+      padding: responsivePagePadding(context),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Text(
-            'Ind AS 116 / IFRS 16 Transitions',
-            style: TextStyle(
-              fontSize: 28,
+          Text(
+            meta.$1,
+            style: const TextStyle(
+              fontSize: 26,
               fontWeight: FontWeight.bold,
               color: Color(0xFF0F172A),
             ),
           ),
           const SizedBox(height: 4),
-          const Text(
-            'Compute first-time adoption entries under Modified or Full Retrospective approach.',
-            style: TextStyle(color: Color(0xFF64748B), fontSize: 15),
+          Text(
+            meta.$2,
+            style: const TextStyle(color: Color(0xFF64748B), fontSize: 14.5),
           ),
-          const SizedBox(height: 24),
+          const SizedBox(height: 18),
 
-          // Approach selector
-          _approachSelector(),
-          const SizedBox(height: 24),
+          // Concise plain-English guide ONLY for the selected transition method
+          _approachExplainerBanner(),
+          const SizedBox(height: 18),
 
-          // Input form
-          _inputForm(),
-          const SizedBox(height: 24),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              ChoiceChip(
+                avatar: const Icon(Icons.auto_awesome_mosaic_outlined, size: 17),
+                selected: _bulkMigrationMode,
+                label: Text(
+                  _approach == 'MID_STREAM_CUTOVER'
+                      ? 'Guided Portfolio Migration (Excel / CSV + Balance Sheet Auto-Reconcile)'
+                      : 'Guided Portfolio Adoption (Excel / CSV + Reliefs + C12 Bridge)',
+                ),
+                onSelected: (_) => setState(() => _bulkMigrationMode = true),
+              ),
+              ChoiceChip(
+                avatar: const Icon(Icons.calculate_outlined, size: 17),
+                selected: !_bulkMigrationMode,
+                label: const Text('Single Lease Quick Calculator'),
+                onSelected: (_) => setState(() => _bulkMigrationMode = false),
+              ),
+            ],
+          ),
+          const SizedBox(height: 18),
 
-          // Results
-          if (_result != null) ...[
-            _journalEntries(),
+          if (_bulkMigrationMode)
+            _approach == 'MID_STREAM_CUTOVER'
+                ? const BulkMigrationPanel()
+                : BulkAdoptionPanel(approach: _approach)
+          else ...[
+            // Input form
+            _inputForm(),
             const SizedBox(height: 24),
-            _openingSchedule(),
+
+            // Results
+            if (_result != null) ...[
+              _journalEntries(),
+              const SizedBox(height: 24),
+              _openingSchedule(),
+            ],
           ],
         ],
       ),
     );
   }
 
-  Widget _approachSelector() => Container(
-    padding: const EdgeInsets.all(20),
-    decoration: BoxDecoration(
-      color: Colors.white,
-      borderRadius: BorderRadius.circular(12),
-      border: Border.all(color: const Color(0xFFE2E8F0)),
-    ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          'Transition Approach',
-          style: TextStyle(
-            fontSize: 15,
-            fontWeight: FontWeight.w600,
-            color: Color(0xFF0F172A),
-          ),
-        ),
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            _approachCard(
-              'MODIFIED_RETROSPECTIVE',
-              'Modified Retrospective',
-              'Ind AS 116.C8 — Measure liability at PV of remaining payments at transition IBR. ROU = Liability ± adjustments.',
-              Icons.auto_fix_high,
-            ),
-            const SizedBox(width: 16),
-            _approachCard(
-              'FULL_RETROSPECTIVE',
-              'Full Retrospective',
-              'Ind AS 116.C3 — Recompute as if standard applied from lease inception. Adjust retained earnings.',
-              Icons.history,
-            ),
-          ],
-        ),
-      ],
-    ),
-  );
+  Widget _approachExplainerBanner() {
+    String headline;
+    String body;
+    switch (_approach) {
+      case 'MID_STREAM_CUTOVER':
+        headline = 'When to use "Migrate from Excel / Other Software" (Mid-Stream Cutover):';
+        body =
+            'Upload 10–500 leases in one Excel/CSV file from your legacy spreadsheet or software. Don\'t have per-lease audited Liability or ROU numbers? Leave them blank and enter your Audited Balance Sheet Total Lease Liability & Total ROU — Fintools computes every lease internally (honouring escalations, frequency, security deposits & ARO) and reconciles the total to match your Audited Balance Sheet to ₹0.00.';
+        break;
+      case 'MODIFIED_RETROSPECTIVE_C8B1':
+        headline = 'When to use Modified Retrospective C8(b)(i):';
+        body =
+            'Use when adopting Ind AS 116 for the first time and you want lower future depreciation expense (because ROU is depreciated from original lease start date), accepting an opening adjustment to Retained Earnings.';
+        break;
+      case 'FULL_RETROSPECTIVE':
+        headline = 'When to use Full Retrospective (Para C3):';
+        body =
+            'Use when adopting Ind AS 116 for the first time and restating prior-year comparative financial statements using the original historical IBR from lease commencement.';
+        break;
+      default:
+        headline = 'When to use Simple First-Time Adoption C8(b)(ii) / Ind AS 101:';
+        body =
+            'Best for 90% of first-time Ind AS 116 / IPO companies. Measures Lease Liability at PV of remaining rent using today\'s IBR and sets ROU Asset equal to Liability (± existing prepaid/accrued rent), with zero impact on Retained Earnings.';
+    }
 
-  Widget _approachCard(String value, String title, String desc, IconData icon) {
-    final selected = _approach == value;
-    return Expanded(
-      child: InkWell(
-        onTap: () => setState(() => _approach = value),
-        borderRadius: BorderRadius.circular(12),
-        child: Container(
-          padding: const EdgeInsets.all(20),
-          decoration: BoxDecoration(
-            color: selected ? const Color(0xFFEEF2FF) : Colors.white,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(
-              color: selected
-                  ? const Color(0xFF4F46E5)
-                  : const Color(0xFFE2E8F0),
-              width: selected ? 2 : 1,
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFCBD5E1)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.info_outline, color: Color(0xFF4F46E5), size: 18),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  headline,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 12.5,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  body,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: Color(0xFF475569),
+                    height: 1.45,
+                  ),
+                ),
+              ],
             ),
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Icon(
-                    icon,
-                    color: selected
-                        ? const Color(0xFF4F46E5)
-                        : const Color(0xFF94A3B8),
-                    size: 24,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(
-                      title,
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: selected
-                            ? const Color(0xFF4F46E5)
-                            : const Color(0xFF0F172A),
-                      ),
-                    ),
-                  ),
-                  if (selected)
-                    const Icon(
-                      Icons.check_circle,
-                      color: Color(0xFF4F46E5),
-                      size: 20,
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Text(
-                desc,
-                style: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
-              ),
-            ],
-          ),
-        ),
+        ],
       ),
     );
   }
@@ -279,72 +378,60 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
           ),
         ),
         const SizedBox(height: 16),
-        Row(
+        ResponsiveGrid(
+          desktopCols: 3,
+          tabletCols: 2,
+          mobileCols: 1,
           children: [
-            Expanded(child: _field('Lease Title', _titleCtrl)),
-            const SizedBox(width: 16),
-            Expanded(child: _field('Transition Date', _transDateCtrl)),
-            const SizedBox(width: 16),
-            if (_approach == 'FULL_RETROSPECTIVE')
-              Expanded(child: _field('Original Start Date', _origStartCtrl))
-            else
-              Expanded(
-                child: _field(
-                  'Prepaid/Accrued (±)',
-                  _prepaidCtrl,
-                  isNumber: true,
-                ),
-              ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Row(
-          children: [
-            Expanded(
-              child: _field('Monthly Rent (₹)', _rentCtrl, isNumber: true),
+            _field('Lease Title (e.g. Mumbai Office)', _titleCtrl),
+            _field(
+              _approach == 'MID_STREAM_CUTOVER'
+                  ? 'Migration / Cutover Date (YYYY-MM-DD)'
+                  : 'Transition Date (YYYY-MM-DD)',
+              _transDateCtrl,
             ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: _field(
-                'Remaining Term (Months)',
-                _termCtrl,
+            if (_approach == 'FULL_RETROSPECTIVE' ||
+                _approach == 'MODIFIED_RETROSPECTIVE_C8B1')
+              _field('Original Start Date (YYYY-MM-DD)', _origStartCtrl)
+            else if (_approach == 'MODIFIED_RETROSPECTIVE_C8B2')
+              _field('Prepaid / Accrued Rent (± ₹)', _prepaidCtrl, isNumber: true),
+            _field('Monthly Rent (₹)', _rentCtrl, isNumber: true),
+            _field(
+              (_approach == 'FULL_RETROSPECTIVE' ||
+                      _approach == 'MODIFIED_RETROSPECTIVE_C8B1')
+                  ? 'Total Original Lease Term (Months)'
+                  : 'Remaining Lease Term (Months)',
+              _termCtrl,
+              isNumber: true,
+            ),
+            _field(
+              _approach == 'MID_STREAM_CUTOVER'
+                  ? 'Existing Historical IBR (%)'
+                  : _approach == 'FULL_RETROSPECTIVE'
+                  ? 'Original IBR (%)'
+                  : 'Transition Date IBR (%)',
+              _ibrCtrl,
+              isNumber: true,
+            ),
+            if (_approach == 'MID_STREAM_CUTOVER') ...[
+              _field(
+                'Audited Opening Lease Liability (₹)',
+                _carryingLiabCtrl,
                 isNumber: true,
               ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(child: _field('IBR (%)', _ibrCtrl, isNumber: true)),
-          ],
-        ),
-        if (_approach == 'MODIFIED_RETROSPECTIVE') ...[
-          const SizedBox(height: 16),
-          Row(
-            children: [
-              Expanded(
-                child: _field(
-                  'Initial Direct Costs',
-                  _directCostsCtrl,
-                  isNumber: true,
-                ),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: _field(
-                  'Lease Incentives',
-                  _incentivesCtrl,
-                  isNumber: true,
-                ),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: _field(
-                  'Restoration Costs',
-                  _restorationCtrl,
-                  isNumber: true,
-                ),
+              _field(
+                'Audited Opening ROU Asset (₹)',
+                _carryingRouCtrl,
+                isNumber: true,
               ),
             ],
-          ),
-        ],
+            if (_approach == 'MODIFIED_RETROSPECTIVE_C8B2') ...[
+              _field('Initial Direct Costs', _directCostsCtrl, isNumber: true),
+              _field('Lease Incentives', _incentivesCtrl, isNumber: true),
+              _field('Restoration Costs', _restorationCtrl, isNumber: true),
+            ],
+          ],
+        ),
         const SizedBox(height: 20),
         Row(
           children: [
@@ -371,11 +458,9 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
             if (_result != null) ...[
               const SizedBox(width: 12),
               OutlinedButton.icon(
-                onPressed: _titleCtrl.text.trim().isEmpty
-                    ? null
-                    : _addToPortfolio,
+                onPressed: _addToPortfolio,
                 icon: const Icon(Icons.add_circle_outline, size: 18),
-                label: const Text('Add to Portfolio'),
+                label: const Text('Add to Lease Portfolio'),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: const Color(0xFF10B981),
                   side: const BorderSide(color: Color(0xFF10B981)),
@@ -406,31 +491,34 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
+            runSpacing: 10,
             children: [
               Text(
-                'Transition Journal Entry — ${r['approach'] == 'FULL_RETROSPECTIVE' ? 'Full Retrospective' : 'Modified Retrospective'}',
+                'Opening Journal Entry — ${r['approach'] == 'FULL_RETROSPECTIVE' ? 'Full Retrospective' : r['approach'] == 'MID_STREAM_CUTOVER' ? 'Excel / Software Migration' : 'Modified Retrospective'}',
                 style: const TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w600,
                   color: Color(0xFF0F172A),
                 ),
               ),
-              Row(
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
                 children: [
                   _chip(
                     'Liability',
                     '₹${_f((r['leaseLiability'] as num).toDouble())}',
                     const Color(0xFF4F46E5),
                   ),
-                  const SizedBox(width: 8),
                   _chip(
                     'ROU',
                     '₹${_f((r['rouAsset'] as num).toDouble())}',
                     const Color(0xFF8B5CF6),
                   ),
-                  const SizedBox(width: 8),
                   _chip(
                     'RE Adj.',
                     '₹${_f((r['retainedEarningsAdjustment'] as num).toDouble())}',
@@ -441,8 +529,7 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
             ],
           ),
           const SizedBox(height: 16),
-          SizedBox(
-            width: double.infinity,
+          ScrollableDataTable(
             child: DataTable(
               headingRowColor: WidgetStateProperty.all(const Color(0xFFF8FAFC)),
               headingTextStyle: const TextStyle(
@@ -524,8 +611,7 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
             ),
           ),
           const Divider(color: Color(0xFFE2E8F0), height: 1),
-          SizedBox(
-            width: double.infinity,
+          ScrollableDataTable(
             child: DataTable(
               headingRowColor: WidgetStateProperty.all(const Color(0xFFF8FAFC)),
               headingTextStyle: const TextStyle(
@@ -667,6 +753,8 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
     _directCostsCtrl.dispose();
     _incentivesCtrl.dispose();
     _restorationCtrl.dispose();
+    _carryingLiabCtrl.dispose();
+    _carryingRouCtrl.dispose();
     super.dispose();
   }
 }

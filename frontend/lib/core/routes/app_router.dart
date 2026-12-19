@@ -6,6 +6,7 @@ import '../../features/lease_contracts/presentation/pages/lease_contracts_page.d
 import '../../features/lease_amortisation/presentation/pages/amortisation_page.dart';
 import '../../features/reporting/presentation/pages/reporting_page.dart';
 import '../../features/transitions/presentation/pages/transitions_page.dart';
+import '../../features/advanced_leases/presentation/pages/advanced_leases_page.dart';
 import '../../features/auth/presentation/pages/login_page.dart';
 import '../../features/dashboard/presentation/pages/dashboard_page.dart';
 import '../../features/dashboard/presentation/pages/admin_page.dart';
@@ -25,15 +26,26 @@ final GlobalKey<NavigatorState> _shellNavigatorKey = GlobalKey<NavigatorState>(
   debugLabel: 'shell',
 );
 
+/// Notifier that triggers GoRouter redirects without destroying & recreating the GoRouter tree.
+class _RouterRefreshNotifier extends ChangeNotifier {
+  void refresh() => notifyListeners();
+}
+
 final appRouterProvider = Provider<GoRouter>((ref) {
-  final authState = ref.watch(authStateChangesProvider);
-  final isMock = ref.watch(isMockLoggedInProvider);
+  final refreshNotifier = _RouterRefreshNotifier();
+
+  ref.listen(authStateChangesProvider, (_, _) => refreshNotifier.refresh());
+  ref.listen(isMockLoggedInProvider, (_, _) => refreshNotifier.refresh());
+  ref.onDispose(refreshNotifier.dispose);
 
   return GoRouter(
     navigatorKey: _rootNavigatorKey,
     initialLocation: '/',
+    refreshListenable: refreshNotifier,
     redirect: (context, state) {
-      final isLoggedIn = authState.value != null || isMock;
+      final authState = ref.read(authStateChangesProvider);
+      final isMock = ref.read(isMockLoggedInProvider);
+      final isLoggedIn = authState.valueOrNull != null || isMock;
       final isLoggingIn = state.matchedLocation == '/login';
       final isPublic =
           state.matchedLocation == '/' ||
@@ -53,7 +65,6 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       return null;
     },
     routes: [
-      // Public website routes (no shell)
       GoRoute(path: '/', builder: (context, state) => const LandingPage()),
       GoRoute(
         path: '/pricing',
@@ -61,12 +72,14 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(path: '/about', builder: (context, state) => const AboutPage()),
       GoRoute(path: '/login', builder: (context, state) => const LoginPage()),
-
-      // Authenticated app routes (with shell)
       ShellRoute(
         navigatorKey: _shellNavigatorKey,
         builder: (context, state, child) {
-          return ShellLayout(currentPath: state.matchedLocation, child: child);
+          return ShellLayout(
+            currentPath: state.matchedLocation,
+            currentUri: state.uri.toString(),
+            child: child,
+          );
         },
         routes: [
           GoRoute(
@@ -74,7 +87,6 @@ final appRouterProvider = Provider<GoRouter>((ref) {
             pageBuilder: (context, state) =>
                 const NoTransitionPage(child: DashboardPage()),
           ),
-          // ─── Leasing Module (4 tabs) ───────────────
           GoRoute(
             path: '/contracts',
             pageBuilder: (context, state) =>
@@ -92,10 +104,20 @@ final appRouterProvider = Provider<GoRouter>((ref) {
           ),
           GoRoute(
             path: '/transitions',
-            pageBuilder: (context, state) =>
-                const NoTransitionPage(child: TransitionsPage()),
+            pageBuilder: (context, state) => NoTransitionPage(
+              child: TransitionsPage(
+                initialApproach: state.uri.queryParameters['approach'],
+              ),
+            ),
           ),
-          // ─── Management ────────────────────────────
+          GoRoute(
+            path: '/advanced-leases',
+            pageBuilder: (context, state) => NoTransitionPage(
+              child: AdvancedLeasesPage(
+                initialTab: state.uri.queryParameters['tab'],
+              ),
+            ),
+          ),
           GoRoute(
             path: '/admin',
             pageBuilder: (context, state) =>
@@ -113,8 +135,11 @@ final appRouterProvider = Provider<GoRouter>((ref) {
           ),
           GoRoute(
             path: '/settings',
-            pageBuilder: (context, state) =>
-                const NoTransitionPage(child: SettingsPage()),
+            pageBuilder: (context, state) => NoTransitionPage(
+              child: SettingsPage(
+                initialTab: state.uri.queryParameters['tab'],
+              ),
+            ),
           ),
         ],
       ),

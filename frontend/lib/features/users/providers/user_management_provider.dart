@@ -1,8 +1,26 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import '../../../main.dart';
 import '../../auth/domain/user_profile.dart';
 import '../../auth/providers/auth_provider.dart';
 import '../../audit/data/audit_service.dart';
+import '../../onboarding/onboarding_provider.dart';
+import '../../../core/providers/notifications_provider.dart';
+
+/// Local sandbox invited users list when Firebase Firestore is not configured.
+final _sandboxUsersProvider = StateProvider<List<AuthUserProfile>>((ref) {
+  return [
+    AuthUserProfile(
+      uid: 'sandbox_uid_local',
+      email: 'admin@yourcompany.com',
+      name: 'Workspace Admin',
+      role: Role.userAdmin,
+      tenantId: 'default-tenant',
+      status: 'Active',
+      lastActive: DateTime.now(),
+    ),
+  ];
+});
 
 // ─── Stream Provider ─────────────────────────────────────────────────────────
 
@@ -10,27 +28,9 @@ final usersStreamProvider = StreamProvider.autoDispose<List<AuthUserProfile>>((
   ref,
 ) {
   final isMock = ref.watch(isMockLoggedInProvider);
-  if (isMock) {
-    return Stream.value([
-      AuthUserProfile(
-        uid: 'mock_uid_123',
-        email: 'mock@fintools.app',
-        name: 'Mock User',
-        role: Role.superAdmin,
-        tenantId: 'mock_tenant',
-        status: 'Active',
-        lastActive: DateTime.now(),
-      ),
-      AuthUserProfile(
-        uid: 'mock_uid_456',
-        email: 'guest@fintools.app',
-        name: 'Guest Editor',
-        role: Role.userTenant,
-        tenantId: 'mock_tenant',
-        status: 'Active',
-        lastActive: DateTime.now(),
-      ),
-    ]);
+  if (isMock || !isFirebaseConfigured) {
+    final localUsers = ref.watch(_sandboxUsersProvider);
+    return Stream.value(localUsers);
   }
 
   final currentUser = ref.watch(authProfileProvider).value;
@@ -157,6 +157,7 @@ class UserManagementNotifier extends StateNotifier<UserManagementState> {
         .read(auditServiceProvider)
         .logEvent(
           action: action,
+          module: 'Users',
           details: details,
           userId: targetId,
           userName: targetName,
@@ -173,8 +174,34 @@ class UserManagementNotifier extends StateNotifier<UserManagementState> {
       return;
     }
 
-    // In a real app we would use Firebase Functions to securely create the auth user
-    // we bypass that right now by simulating an invite to the users collection.
+    if (!isFirebaseConfigured || _ref.read(isMockLoggedInProvider)) {
+      final newUser = user.copyWith(
+        uid: 'sandbox_${DateTime.now().millisecondsSinceEpoch}',
+        tenantId: user.tenantId ?? currentUser.tenantId,
+        status: 'Invited',
+        lastActive: DateTime.now(),
+      );
+      final existing = _ref.read(_sandboxUsersProvider);
+      _ref.read(_sandboxUsersProvider.notifier).state = [...existing, newUser];
+      _ref.read(onboardingProgressProvider.notifier).markTeamInvited();
+      _addLog(
+        newUser.uid,
+        newUser.name,
+        'Invited',
+        'Invited as ${newUser.role.displayName}',
+      );
+      _ref.read(notificationsProvider.notifier).notify(
+        title: 'Team Member Invited',
+        message:
+            '${newUser.name} (${newUser.email}) invited as ${newUser.role.displayName}.',
+        category: NotificationCategory.team,
+        severity: NotificationSeverity.success,
+        actionRoute: '/users',
+        actionLabel: 'Manage team',
+      );
+      state = state.copyWith(isLoading: false);
+      return;
+    }
 
     // Use an auto-generated ID for the invited user as a placeholder until they sign up
     final docRef = FirebaseFirestore.instance.collection('users').doc();
@@ -191,11 +218,21 @@ class UserManagementNotifier extends StateNotifier<UserManagementState> {
 
     try {
       await docRef.set(newUser.toMap());
+      _ref.read(onboardingProgressProvider.notifier).markTeamInvited();
       _addLog(
         newUser.uid,
         newUser.name,
         'Invited',
         'Invited as ${newUser.role.displayName}',
+      );
+      _ref.read(notificationsProvider.notifier).notify(
+        title: 'Team Member Invited',
+        message:
+            '${newUser.name} (${newUser.email}) invited as ${newUser.role.displayName}.',
+        category: NotificationCategory.team,
+        severity: NotificationSeverity.success,
+        actionRoute: '/users',
+        actionLabel: 'Manage team',
       );
     } catch (e) {
       state = state.copyWith(error: e.toString());
@@ -208,9 +245,25 @@ class UserManagementNotifier extends StateNotifier<UserManagementState> {
     state = state.copyWith(isLoading: true);
 
     try {
-      final docRef = FirebaseFirestore.instance.collection('users').doc(id);
-      await docRef.update(updatedData.toMap());
+      if (!isFirebaseConfigured || _ref.read(isMockLoggedInProvider)) {
+        final existing = _ref.read(_sandboxUsersProvider);
+        _ref.read(_sandboxUsersProvider.notifier).state = existing
+            .map((u) => u.uid == id ? updatedData : u)
+            .toList();
+      } else {
+        final docRef = FirebaseFirestore.instance.collection('users').doc(id);
+        await docRef.update(updatedData.toMap());
+      }
       _addLog(id, updatedData.name, 'Updated', 'Profile updated');
+      _ref.read(notificationsProvider.notifier).notify(
+        title: 'Team Member Updated',
+        message:
+            '${updatedData.name} updated (${updatedData.role.displayName}, ${updatedData.status}).',
+        category: NotificationCategory.team,
+        severity: NotificationSeverity.info,
+        actionRoute: '/users',
+        actionLabel: 'View team',
+      );
     } catch (e) {
       state = state.copyWith(error: e.toString());
     } finally {
@@ -221,13 +274,28 @@ class UserManagementNotifier extends StateNotifier<UserManagementState> {
   Future<void> removeUser(String id, {String? userName}) async {
     state = state.copyWith(isLoading: true);
     try {
-      await FirebaseFirestore.instance.collection('users').doc(id).delete();
+      if (!isFirebaseConfigured || _ref.read(isMockLoggedInProvider)) {
+        final existing = _ref.read(_sandboxUsersProvider);
+        _ref.read(_sandboxUsersProvider.notifier).state = existing
+            .where((u) => u.uid != id)
+            .toList();
+      } else {
+        await FirebaseFirestore.instance.collection('users').doc(id).delete();
+      }
       state = state.copyWith(
         selectedUserIds: Set.from(state.selectedUserIds)..remove(id),
       );
       if (userName != null) {
         _addLog(id, userName, 'Removed', 'User removed from system');
       }
+      _ref.read(notificationsProvider.notifier).notify(
+        title: 'Team Member Removed',
+        message: '${userName ?? 'A team member'} was removed from the workspace.',
+        category: NotificationCategory.team,
+        severity: NotificationSeverity.warning,
+        actionRoute: '/users',
+        actionLabel: 'View team',
+      );
     } catch (e) {
       state = state.copyWith(error: e.toString());
     } finally {
@@ -240,12 +308,19 @@ class UserManagementNotifier extends StateNotifier<UserManagementState> {
     final ids = state.selectedUserIds;
 
     try {
-      final batch = FirebaseFirestore.instance.batch();
-      for (final id in ids) {
-        final ref = FirebaseFirestore.instance.collection('users').doc(id);
-        batch.update(ref, {'role': newRole.name});
+      if (!isFirebaseConfigured || _ref.read(isMockLoggedInProvider)) {
+        final existing = _ref.read(_sandboxUsersProvider);
+        _ref.read(_sandboxUsersProvider.notifier).state = existing
+            .map((u) => ids.contains(u.uid) ? u.copyWith(role: newRole) : u)
+            .toList();
+      } else {
+        final batch = FirebaseFirestore.instance.batch();
+        for (final id in ids) {
+          final ref = FirebaseFirestore.instance.collection('users').doc(id);
+          batch.update(ref, {'role': newRole.name});
+        }
+        await batch.commit();
       }
-      await batch.commit();
 
       state = state.copyWith(selectedUserIds: {});
       _addLog(
@@ -253,6 +328,14 @@ class UserManagementNotifier extends StateNotifier<UserManagementState> {
         'System',
         'Bulk Role Change',
         '${ids.length} users updated to ${newRole.displayName}',
+      );
+      _ref.read(notificationsProvider.notifier).notify(
+        title: 'Team Roles Updated',
+        message: '${ids.length} user(s) changed to ${newRole.displayName}.',
+        category: NotificationCategory.team,
+        severity: NotificationSeverity.info,
+        actionRoute: '/users',
+        actionLabel: 'View team',
       );
     } catch (e) {
       state = state.copyWith(error: e.toString());
@@ -266,12 +349,19 @@ class UserManagementNotifier extends StateNotifier<UserManagementState> {
     final ids = state.selectedUserIds;
 
     try {
-      final batch = FirebaseFirestore.instance.batch();
-      for (final id in ids) {
-        final ref = FirebaseFirestore.instance.collection('users').doc(id);
-        batch.update(ref, {'status': 'Suspended'});
+      if (!isFirebaseConfigured || _ref.read(isMockLoggedInProvider)) {
+        final existing = _ref.read(_sandboxUsersProvider);
+        _ref.read(_sandboxUsersProvider.notifier).state = existing
+            .map((u) => ids.contains(u.uid) ? u.copyWith(status: 'Suspended') : u)
+            .toList();
+      } else {
+        final batch = FirebaseFirestore.instance.batch();
+        for (final id in ids) {
+          final ref = FirebaseFirestore.instance.collection('users').doc(id);
+          batch.update(ref, {'status': 'Suspended'});
+        }
+        await batch.commit();
       }
-      await batch.commit();
 
       state = state.copyWith(selectedUserIds: {});
       _addLog(
@@ -279,6 +369,14 @@ class UserManagementNotifier extends StateNotifier<UserManagementState> {
         'System',
         'Bulk Suspend',
         '${ids.length} users suspended',
+      );
+      _ref.read(notificationsProvider.notifier).notify(
+        title: 'Team Members Suspended',
+        message: '${ids.length} workspace user(s) were suspended.',
+        category: NotificationCategory.team,
+        severity: NotificationSeverity.warning,
+        actionRoute: '/users',
+        actionLabel: 'View team',
       );
     } catch (e) {
       state = state.copyWith(error: e.toString());
@@ -292,15 +390,30 @@ class UserManagementNotifier extends StateNotifier<UserManagementState> {
     final ids = state.selectedUserIds;
 
     try {
-      final batch = FirebaseFirestore.instance.batch();
-      for (final id in ids) {
-        final ref = FirebaseFirestore.instance.collection('users').doc(id);
-        batch.delete(ref);
+      if (!isFirebaseConfigured || _ref.read(isMockLoggedInProvider)) {
+        final existing = _ref.read(_sandboxUsersProvider);
+        _ref.read(_sandboxUsersProvider.notifier).state = existing
+            .where((u) => !ids.contains(u.uid))
+            .toList();
+      } else {
+        final batch = FirebaseFirestore.instance.batch();
+        for (final id in ids) {
+          final ref = FirebaseFirestore.instance.collection('users').doc(id);
+          batch.delete(ref);
+        }
+        await batch.commit();
       }
-      await batch.commit();
 
       state = state.copyWith(selectedUserIds: {});
       _addLog('system', 'System', 'Bulk Remove', '${ids.length} users removed');
+      _ref.read(notificationsProvider.notifier).notify(
+        title: 'Team Members Removed',
+        message: '${ids.length} user(s) removed from the workspace.',
+        category: NotificationCategory.team,
+        severity: NotificationSeverity.warning,
+        actionRoute: '/users',
+        actionLabel: 'View team',
+      );
     } catch (e) {
       state = state.copyWith(error: e.toString());
     } finally {

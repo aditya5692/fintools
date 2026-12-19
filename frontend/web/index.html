@@ -1,46 +1,122 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-  <!--
-    If you are serving your web app in a path other than the root, change the
-    href value below to reflect the base path you are serving from.
-
-    The path provided below has to start and end with a slash "/" in order for
-    it to work correctly.
-
-    For more details:
-    * https://developer.mozilla.org/en-US/docs/Web/HTML/Element/base
-
-    This is a placeholder for base href that will be replaced by the value of
-    the `--base-href` argument provided to `flutter build`.
-  -->
   <base href="$FLUTTER_BASE_HREF">
 
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
-  <meta name="description" content="A new Flutter project.">
+  <meta name="description" content="Fintools — Ind AS 116 & IFRS 16 Lease Accounting Platform">
 
   <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="apple-mobile-web-app-title" content="lease_saas_frontend">
+  <meta name="apple-mobile-web-app-title" content="Fintools">
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
 
-  <!-- Favicon -->
   <link rel="icon" type="image/png" href="favicon.png"/>
-
-  <title>lease_saas_frontend</title>
+  <title>Fintools — Ind AS 116 & IFRS 16 Lease Accounting</title>
   <link rel="manifest" href="manifest.json">
+
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #F8FAFC;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    #loading-splash {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: #F8FAFC;
+      z-index: 9999;
+      transition: opacity 0.2s ease;
+    }
+    .spinner {
+      width: 38px;
+      height: 38px;
+      border: 3.5px solid #E2E8F0;
+      border-top-color: #4F46E5;
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+    }
+    .brand {
+      margin-top: 16px;
+      font-size: 18px;
+      font-weight: 700;
+      color: #0F172A;
+      letter-spacing: -0.02em;
+    }
+    .sub {
+      margin-top: 6px;
+      font-size: 13px;
+      color: #64748B;
+      text-align: center;
+      max-width: 420px;
+      padding: 0 16px;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+  </style>
 </head>
 <body>
-  <!--
-    You can customize the "flutter_bootstrap.js" script.
-    This is useful to provide a custom configuration to the Flutter loader
-    or to give the user feedback during the initialization process.
+  <div id="loading-splash">
+    <div class="spinner"></div>
+    <div class="brand">Fintools</div>
+    <div class="sub" id="loading-status">Loading Ind AS 116 / IFRS 16 Workspace...</div>
+  </div>
 
-    For more details:
-    * https://docs.flutter.dev/platform-integration/web/initialization
-  -->
+  <script>
+    (function () {
+      var removed = false;
+      function hideSplash() {
+        if (removed) return;
+        removed = true;
+        var splash = document.getElementById('loading-splash');
+        if (splash) {
+          splash.style.opacity = '0';
+          splash.style.pointerEvents = 'none';
+          setTimeout(function () { splash.remove(); }, 220);
+        }
+      }
+
+      // 1. Standard Flutter first-frame event
+      window.addEventListener('flutter-first-frame', hideSplash);
+
+      // 2. Fallback: remove splash as soon as Flutter mounts its canvas view
+      var obs = new MutationObserver(function () {
+        if (document.querySelector('flutter-view, flt-glass-pane')) {
+          setTimeout(hideSplash, 150);
+          obs.disconnect();
+        }
+      });
+      obs.observe(document.body, { childList: true, subtree: true });
+
+      // 3. Surface any boot error instead of hanging silently
+      window.addEventListener('error', function (e) {
+        var el = document.getElementById('loading-status');
+        if (el && !removed) {
+          el.style.color = '#DC2626';
+          el.textContent = 'Startup error: ' + (e.message || 'Check browser console (F12)');
+        }
+      });
+      window.addEventListener('unhandledrejection', function (e) {
+        var el = document.getElementById('loading-status');
+        if (el && !removed) {
+          el.style.color = '#DC2626';
+          el.textContent = 'Load error: ' + (e.reason && e.reason.message ? e.reason.message : String(e.reason));
+        }
+      });
+    })();
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>

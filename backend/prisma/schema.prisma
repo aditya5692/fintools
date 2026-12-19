@@ -8,78 +8,177 @@ datasource db {
 }
 
 model Tenant {
-  id               String         @id @default(uuid())
-  name             String
-  subscriptionTier String         @default("BASIC") // BASIC, PRO, ENTERPRISE
-  maxLeases        Int            @default(1)
-  status           String         @default("ACTIVE")
-  createdAt        DateTime       @default(now())
-  
-  users            User[]
-  subscriptions    Subscription[]
-  leases           Lease[]
+  id                 String            @id @default(uuid())
+  name               String
+  cinNumber          String?
+  gstin              String?
+  registeredAddress  String?
+  industry           String            @default("Technology")
+  companySize        String            @default("51 - 250 Employees")
+  country            String            @default("India")
+  currency           String            @default("INR")
+  accountingStandard String            @default("Ind AS 116")
+  dateFormat         String            @default("DD/MM/YYYY")
+  financialYearStart String            @default("April 1")
+  leaseOutputPeriod  String            @default("Monthly")
+  twoFactorEnabled   Boolean           @default(false)
+  subscriptionTier   String            @default("STARTER") // STARTER, PROFESSIONAL, ENTERPRISE
+  maxLeases          Int               @default(25)
+  status             String            @default("ACTIVE")
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+
+  users              User[]
+  subscriptions      Subscription[]
+  invoices           BillingInvoice[]
+  leases             Lease[]
+  periodLocks        PeriodCloseLock[]
+  auditLogs          AuditLog[]
 }
 
 model User {
-  id        String  @id @default(uuid())
-  tenantId  String
-  role      String  @default("VIEWER") // SUPERADMIN, ADMIN, AUDITOR, VIEWER
-  ssoId     String?
-  email     String  @unique
-  
-  tenant    Tenant  @relation(fields: [tenantId], references: [id])
+  id       String  @id @default(uuid())
+  tenantId String
+  fullName String  @default("Workspace Admin")
+  role     String  @default("VIEWER") // SUPERADMIN, ADMIN, PREPARER, REVIEWER, AUDITOR, VIEWER
+  ssoId    String?
+  email    String  @unique
+
+  tenant   Tenant  @relation(fields: [tenantId], references: [id])
 }
 
 model Subscription {
-  id        String   @id @default(uuid())
-  tenantId  String
-  planTier  String
-  mrr       Decimal  @db.Decimal(19, 4)
-  startDate DateTime
-  endDate   DateTime
-  
-  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  id                String   @id @default(uuid())
+  tenantId          String
+  planTier          String   // STARTER, PROFESSIONAL, ENTERPRISE
+  billingCycle      String   @default("ANNUAL") // MONTHLY, ANNUAL
+  status            String   @default("TRIAL") // TRIAL, ACTIVE, CANCELLED, PAST_DUE
+  mrr               Decimal  @db.Decimal(19, 4)
+  razorpayOrderId   String?
+  razorpayPaymentId String?
+  startDate         DateTime
+  endDate           DateTime
+  createdAt         DateTime @default(now())
+
+  tenant            Tenant   @relation(fields: [tenantId], references: [id])
+}
+
+model BillingInvoice {
+  id                String   @id @default(uuid())
+  tenantId          String
+  invoiceNumber     String   @unique
+  planTier          String
+  billingCycle      String
+  description       String
+  baseAmountInr     Decimal  @db.Decimal(19, 2)
+  gstAmountInr      Decimal  @db.Decimal(19, 2)
+  totalAmountInr    Decimal  @db.Decimal(19, 2)
+  status            String   @default("PAID") // PAID, PENDING, FAILED, REFUNDED
+  razorpayOrderId   String?
+  razorpayPaymentId String?
+  createdAt         DateTime @default(now())
+
+  tenant            Tenant   @relation(fields: [tenantId], references: [id])
+}
+
+model DemoLead {
+  id             String   @id @default(uuid())
+  name           String
+  email          String
+  company        String
+  phone          String?
+  leaseCountBand String?
+  notes          String?
+  source         String   @default("website")
+  status         String   @default("NEW") // NEW, CONTACTED, DEMO_DONE, PILOT, CONVERTED
+  createdAt      DateTime @default(now())
 }
 
 model Lease {
-  id                  String   @id @default(uuid())
-  tenantId            String
-  contractReference   String
-  currency            String   @default("USD")
-  status              String   @default("DRAFT") // DRAFT, ACTIVE, MODIFIED, TERMINATED
-  initialDiscountRate Decimal  @db.Decimal(7, 4)
-  commencementDate    DateTime
-  endDate             DateTime
-  
-  // Extended contract fields
-  securityDeposit     Decimal? @db.Decimal(19, 4)
-  scope               String   @default("PROPERTY") // PROPERTY, VEHICLE, EQUIPMENT, OTHER
-  paymentFrequency    String   @default("MONTHLY")  // MONTHLY, QUARTERLY, SEMI_ANNUAL, ANNUAL
-  extensionMonths     Int?
-  initialDirectCosts  Decimal? @db.Decimal(19, 4)
-  leaseIncentives     Decimal? @db.Decimal(19, 4)
-  restorationCosts    Decimal? @db.Decimal(19, 4)
-  transitionApproach  String?  // MODIFIED_RETROSPECTIVE, FULL_RETROSPECTIVE
-  transitionDate      DateTime?
-  
-  tenant              Tenant            @relation(fields: [tenantId], references: [id])
-  events              LeaseEvent[]
-  transitions         TransitionRecord[]
+  id                              String    @id @default(uuid())
+  tenantId                        String
+  contractReference               String
+  title                           String    @default("Untitled Lease")
+  vendor                          String?
+  currency                        String    @default("INR")
+  functionalCurrency              String    @default("INR")
+  spotFxRate                      Decimal   @default(1.0) @db.Decimal(12, 6)
+  status                          String    @default("DRAFT") // DRAFT, ACTIVE, MODIFIED, TERMINATED
+  approvalStatus                  String    @default("DRAFT") // DRAFT, PENDING_REVIEW, APPROVED, LOCKED
+  approvedBy                      String?
+  approvedAt                      DateTime?
+
+  initialDiscountRate             Decimal   @db.Decimal(7, 4)
+  commencementDate                DateTime
+  endDate                         DateTime
+  termMonths                      Int       @default(36)
+  basePeriodicPayment             Decimal   @default(0) @db.Decimal(19, 4)
+
+  // Ind AS 116 / IFRS 16 Classification & Timing
+  scope                           String    @default("PROPERTY") // PROPERTY, VEHICLE, EQUIPMENT, OTHER
+  paymentFrequency                String    @default("MONTHLY")  // MONTHLY, QUARTERLY, SEMI_ANNUAL, ANNUAL
+  paymentTiming                   String    @default("END")      // END, BEGINNING, MID, CUSTOM
+  paymentDayOfMonth               Int?
+  ibrType                         String    @default("ANNUALISED") // ANNUALISED, PERIOD_SPECIFIC
+  dayCountConvention              String    @default("ACTUAL_365") // ACTUAL_365, ACTUAL_360, 30_360
+
+  // Day-1 Components (Ind AS 116.24, Ind AS 109, Ind AS 37)
+  securityDeposit                 Decimal?  @db.Decimal(19, 4)
+  securityDepositRate             Decimal?  @db.Decimal(7, 4)
+  prepaidLeasePayments            Decimal?  @db.Decimal(19, 4)
+  initialDirectCosts              Decimal?  @db.Decimal(19, 4)
+  leaseIncentives                 Decimal?  @db.Decimal(19, 4)
+  restorationCosts                Decimal?  @db.Decimal(19, 4)
+  restorationDiscountRate         Decimal?  @db.Decimal(7, 4)
+
+  // Escalations, Non-Lease Components & Indian Tax
+  rentFreePeriods                 Int       @default(0)
+  escalationRate                  Decimal?  @db.Decimal(7, 4)
+  escalationFrequencyMonths       Int?      @default(12)
+  nonLeaseComponent               Decimal?  @db.Decimal(19, 4)
+  combineNonLeaseComponents       Boolean   @default(false)
+  nonRecoverableGstRate           Decimal?  @db.Decimal(5, 2)
+
+  // Options & Recognition Exemptions (Ind AS 116.5–8, 18, 27, 32)
+  extensionMonths                 Int?
+  extensionReasonablyCertain      Boolean   @default(false)
+  purchaseOptionPrice             Decimal?  @db.Decimal(19, 4)
+  purchaseOptionReasonablyCertain Boolean   @default(false)
+  ownershipTransfers              Boolean   @default(false)
+  usefulLifeMonths                Int?
+  residualValueGuarantee          Decimal?  @db.Decimal(19, 4)
+  isExempt                        Boolean   @default(false)
+  exemptionType                   String    @default("NONE") // NONE, SHORT_TERM, LOW_VALUE
+
+  // Immutable Day-1 Initial Recognition Balances (NEVER overwritten on modification)
+  initialLiability                Decimal   @default(0) @db.Decimal(19, 4)
+  initialRou                      Decimal   @default(0) @db.Decimal(19, 4)
+
+  transitionApproach              String?
+  transitionDate                  DateTime?
+  createdAt                       DateTime  @default(now())
+  updatedAt                       DateTime  @updatedAt
+
+  tenant                          Tenant             @relation(fields: [tenantId], references: [id])
+  events                          LeaseEvent[]
+  transitions                     TransitionRecord[]
 }
 
 model LeaseEvent {
   id                  String   @id @default(uuid())
   leaseId             String
-  eventType           String   // INITIAL_RECOGNITION, MODIFICATION, IMPAIRMENT, TERMINATION
+  eventType           String   // INITIAL_RECOGNITION, MODIFICATION, REMEASUREMENT_CPI, SEPARATE_LEASE, IMPAIRMENT, TERMINATION
   effectiveDate       DateTime
   revisedDiscountRate Decimal? @db.Decimal(7, 4)
   oldLiabilityBalance Decimal? @db.Decimal(19, 4)
   newLiabilityBalance Decimal? @db.Decimal(19, 4)
   rouAdjustment       Decimal? @db.Decimal(19, 4)
+  gainLossPnl         Decimal? @db.Decimal(19, 4)
+  impairmentLoss      Decimal? @db.Decimal(19, 4)
   isScenario          Boolean  @default(false)
   recordedAt          DateTime @default(now())
 
-  lease               Lease    @relation(fields: [leaseId], references: [id])
+  lease               Lease                  @relation(fields: [leaseId], references: [id], onDelete: Cascade)
   cashFlows           CashFlowInput[]
   schedules           AmortizationSchedule[]
 }
@@ -89,39 +188,66 @@ model CashFlowInput {
   leaseEventId String
   paymentDate  DateTime
   amount       Decimal    @db.Decimal(19, 4)
-  paymentType  String     // BASE_RENT, VARIABLE_INDEX, INCENTIVE
-  
-  event        LeaseEvent @relation(fields: [leaseEventId], references: [id])
+  paymentType  String     // BASE_RENT, VARIABLE_INDEX, INCENTIVE, PURCHASE_OPTION, RVG
+
+  event        LeaseEvent @relation(fields: [leaseEventId], references: [id], onDelete: Cascade)
 }
 
 model AmortizationSchedule {
-  id                   String     @id @default(uuid())
-  leaseEventId         String
-  periodStart          DateTime
-  periodEnd            DateTime
-  openingLiability     Decimal    @db.Decimal(19, 4)
-  payment              Decimal    @db.Decimal(19, 4)
-  interestExpense      Decimal    @db.Decimal(19, 4)
-  principalReduction   Decimal    @db.Decimal(19, 4)
-  closingLiability     Decimal    @db.Decimal(19, 4)
-  openingRou           Decimal    @db.Decimal(19, 4)
-  depreciationExpense  Decimal    @db.Decimal(19, 4)
-  closingRou           Decimal    @db.Decimal(19, 4)
-  exchangeDifference   Decimal?   @db.Decimal(19, 4)
-  isActive             Boolean    @default(true)
+  id                  String     @id @default(uuid())
+  leaseEventId        String
+  periodNumber        Int        @default(1)
+  periodStart         DateTime
+  periodEnd           DateTime
+  openingLiability    Decimal    @db.Decimal(19, 4)
+  payment             Decimal    @db.Decimal(19, 4)
+  interestExpense     Decimal    @db.Decimal(19, 4)
+  principalReduction  Decimal    @db.Decimal(19, 4)
+  closingLiability    Decimal    @db.Decimal(19, 4)
+  openingRou          Decimal    @db.Decimal(19, 4)
+  depreciationExpense Decimal    @db.Decimal(19, 4)
+  closingRou          Decimal    @db.Decimal(19, 4)
+  exchangeDifference  Decimal?   @db.Decimal(19, 4)
+  isActive            Boolean    @default(true)
 
-  event                LeaseEvent @relation(fields: [leaseEventId], references: [id])
+  event               LeaseEvent @relation(fields: [leaseEventId], references: [id], onDelete: Cascade)
 }
 
 model TransitionRecord {
-  id                      String   @id @default(uuid())
-  leaseId                 String
-  approach                String   // MODIFIED_RETROSPECTIVE, FULL_RETROSPECTIVE
-  transitionDate          DateTime
-  computedLiability       Decimal  @db.Decimal(19, 4)
-  computedRouAsset        Decimal  @db.Decimal(19, 4)
-  retainedEarningsAdjust  Decimal  @db.Decimal(19, 4)
-  createdAt               DateTime @default(now())
-  
-  lease                   Lease    @relation(fields: [leaseId], references: [id])
+  id                     String   @id @default(uuid())
+  leaseId                String
+  approach               String   // MODIFIED_RETROSPECTIVE_C8B2, MODIFIED_RETROSPECTIVE_C8B1, FULL_RETROSPECTIVE, IND_AS_101_IPO, MID_STREAM_CUTOVER
+  transitionDate         DateTime
+  computedLiability      Decimal  @db.Decimal(19, 4)
+  computedRouAsset       Decimal  @db.Decimal(19, 4)
+  retainedEarningsAdjust Decimal  @db.Decimal(19, 4)
+  createdAt              DateTime @default(now())
+
+  lease                  Lease    @relation(fields: [leaseId], references: [id], onDelete: Cascade)
+}
+
+model PeriodCloseLock {
+  id          String   @id @default(uuid())
+  tenantId    String
+  lockedUntil DateTime
+  lockedBy    String
+  reason      String?
+  lockedAt    DateTime @default(now())
+
+  tenant      Tenant   @relation(fields: [tenantId], references: [id])
+}
+
+model AuditLog {
+  id         String   @id @default(uuid())
+  tenantId   String
+  userId     String
+  userEmail  String?
+  entityType String   // LEASE, LEASE_EVENT, PERIOD_LOCK, TRANSITION, BILLING, PROFILE
+  entityId   String
+  action     String   // CREATE, MODIFY, TERMINATE, APPROVE, LOCK, DELETE, UPGRADE
+  beforeJson String?
+  afterJson  String?
+  createdAt  DateTime @default(now())
+
+  tenant     Tenant   @relation(fields: [tenantId], references: [id])
 }

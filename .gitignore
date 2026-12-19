@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+backend/node_modules/
+
+# Build outputs
+dist/
+backend/dist/
+frontend/build/
+frontend/.dart_tool/
+
+# Environment & secrets
+.env
+backend/.env
+*.local
+
+# Debug / analyzer logs
+backend/tsc_output*.txt
+backend/ts_output*.txt
+frontend/analyze.txt
+frontend/analyzer_output.txt
+frontend/build_output*.txt
+frontend/dart_analyze*.txt
+frontend/pub_outdated.txt
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+*.iml

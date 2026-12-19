@@ -1,5 +1,8 @@
+import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/storage/web_storage.dart';
 import '../../providers/user_management_provider.dart';
 import '../../../subscription/providers/subscription_provider.dart';
 import '../../../auth/domain/user_profile.dart';
@@ -18,6 +21,8 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
   bool _isSidePanelOpen = false;
   AuthUserProfile? _editingUser;
   late TabController _tabController;
+  String _auditSearch = '';
+  String _auditModuleFilter = 'All';
 
   @override
   void initState() {
@@ -583,8 +588,30 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // ACTIVITY LOG TAB
+  // ACTIVITY LOG / ICFR AUDIT TRAIL TAB
   // ═══════════════════════════════════════════════════════════════════════════
+
+  void _exportAuditCsv(List<AuditLogEntry> logs) {
+    final buf = StringBuffer('Timestamp,User,Module,Action,Details\n');
+    String q(String s) => '"${s.replaceAll('"', '""')}"';
+    for (final l in logs) {
+      buf.writeln(
+        '${q(l.timestamp.toIso8601String())},${q(l.userName)},${q(l.module)},${q(l.action)},${q(l.details)}',
+      );
+    }
+    final today = DateTime.now().toIso8601String().split('T').first;
+    triggerBrowserDownload(
+      Uint8List.fromList(utf8.encode(buf.toString())),
+      'Fintools_ICFR_Audit_Trail_$today.csv',
+      'text/csv',
+    );
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Exported ${logs.length} audit trail entries to CSV'),
+        backgroundColor: const Color(0xFF10B981),
+      ),
+    );
+  }
 
   Widget _buildActivityLogTab() {
     final logsStream = ref.watch(auditLogsStreamProvider);
@@ -593,23 +620,33 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
       return const Center(child: CircularProgressIndicator());
     }
 
-    final logs = logsStream.value ?? [];
+    final allLogs = logsStream.value ?? [];
+    const modules = [
+      'All',
+      'Contracts',
+      'Amendments',
+      'Reporting',
+      'Migration',
+      'Special Leases',
+      'Users',
+      'Settings',
+      'Security',
+      'Billing',
+    ];
 
-    if (logs.isEmpty) {
-      return const Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(Icons.history, size: 48, color: Color(0xFFCBD5E1)),
-            SizedBox(height: 12),
-            Text(
-              'No activity yet',
-              style: TextStyle(color: Color(0xFF94A3B8), fontSize: 16),
-            ),
-          ],
-        ),
-      );
-    }
+    final q = _auditSearch.trim().toLowerCase();
+    final filtered = allLogs.where((log) {
+      if (_auditModuleFilter != 'All' && log.module != _auditModuleFilter) {
+        return false;
+      }
+      if (q.isNotEmpty) {
+        final hay =
+            '${log.userName} ${log.module} ${log.action} ${log.details}'
+                .toLowerCase();
+        if (!hay.contains(q)) return false;
+      }
+      return true;
+    }).toList();
 
     return Container(
       width: double.infinity,
@@ -618,53 +655,195 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: const Color(0xFFE2E8F0)),
       ),
-      child: SingleChildScrollView(
-        child: DataTable(
-          headingRowColor: WidgetStateProperty.all(const Color(0xFFF8FAFC)),
-          headingTextStyle: const TextStyle(
-            fontWeight: FontWeight.w600,
-            color: Color(0xFF475569),
-            fontSize: 12,
-          ),
-          dataTextStyle: const TextStyle(
-            color: Color(0xFF334155),
-            fontSize: 13,
-          ),
-          columns: const [
-            DataColumn(label: Text('User')),
-            DataColumn(label: Text('Action')),
-            DataColumn(label: Text('Details')),
-            DataColumn(label: Text('Timestamp')),
-          ],
-          rows: logs.map((log) {
-            return DataRow(
-              cells: [
-                DataCell(
-                  Text(
-                    log.userName,
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                ),
-                DataCell(_actionBadge(log.action)),
-                DataCell(
-                  SizedBox(
-                    width: 300,
-                    child: Text(log.details, overflow: TextOverflow.ellipsis),
-                  ),
-                ),
-                DataCell(
-                  Text(
-                    _formatTimestamp(log.timestamp),
-                    style: const TextStyle(
-                      color: Color(0xFF94A3B8),
-                      fontSize: 12,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // Audit Trail Toolbar
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+            child: Wrap(
+              spacing: 12,
+              runSpacing: 10,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              alignment: WrapAlignment.spaceBetween,
+              children: [
+                SizedBox(
+                  width: 300,
+                  child: TextField(
+                    onChanged: (v) => setState(() => _auditSearch = v),
+                    decoration: InputDecoration(
+                      hintText: 'Search audit trail (lease, user, action)...',
+                      prefixIcon: const Icon(Icons.search, size: 18),
+                      isDense: true,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                      ),
                     ),
                   ),
                 ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '${filtered.length} of ${allLogs.length} events',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: Color(0xFF64748B),
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    OutlinedButton.icon(
+                      onPressed: filtered.isEmpty
+                          ? null
+                          : () => _exportAuditCsv(filtered),
+                      icon: const Icon(Icons.download_outlined, size: 16),
+                      label: const Text('Export Audit CSV'),
+                    ),
+                  ],
+                ),
               ],
-            );
-          }).toList(),
-        ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: modules.map((m) {
+                  final selected = _auditModuleFilter == m;
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ChoiceChip(
+                      label: Text(m, style: const TextStyle(fontSize: 12)),
+                      selected: selected,
+                      onSelected: (_) =>
+                          setState(() => _auditModuleFilter = m),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ),
+          ),
+          const Divider(height: 1, color: Color(0xFFE2E8F0)),
+          Expanded(
+            child: filtered.isEmpty
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.history,
+                          size: 46,
+                          color: Color(0xFFCBD5E1),
+                        ),
+                        const SizedBox(height: 10),
+                        Text(
+                          allLogs.isEmpty
+                              ? 'No audit events recorded yet'
+                              : 'No audit events match your filter',
+                          style: const TextStyle(
+                            color: Color(0xFF475569),
+                            fontWeight: FontWeight.w600,
+                            fontSize: 15,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        const Text(
+                          'Every lease creation, modification, termination, ICFR approval, migration, export, period lock, and settings update is logged here automatically.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: Color(0xFF94A3B8),
+                            fontSize: 12.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                : SingleChildScrollView(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: DataTable(
+                        dataRowMinHeight: 46,
+                        dataRowMaxHeight: 72,
+                        headingRowColor: WidgetStateProperty.all(
+                          const Color(0xFFF8FAFC),
+                        ),
+                        headingTextStyle: const TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF475569),
+                          fontSize: 12,
+                        ),
+                        dataTextStyle: const TextStyle(
+                          color: Color(0xFF334155),
+                          fontSize: 13,
+                        ),
+                        columns: const [
+                          DataColumn(label: Text('Timestamp')),
+                          DataColumn(label: Text('User')),
+                          DataColumn(label: Text('Module')),
+                          DataColumn(label: Text('Action')),
+                          DataColumn(label: Text('Audit Details')),
+                        ],
+                        rows: filtered.map((log) {
+                          return DataRow(
+                            cells: [
+                              DataCell(
+                                Text(
+                                  _formatTimestamp(log.timestamp),
+                                  style: const TextStyle(
+                                    color: Color(0xFF64748B),
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                              DataCell(
+                                Text(
+                                  log.userName,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              DataCell(
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFF1F5F9),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    log.module,
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: Color(0xFF475569),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              DataCell(_actionBadge(log.action)),
+                              DataCell(
+                                SizedBox(
+                                  width: 440,
+                                  child: Text(
+                                    log.details,
+                                    maxLines: 3,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ),
+          ),
+        ],
       ),
     );
   }

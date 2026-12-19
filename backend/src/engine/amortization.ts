@@ -1,4 +1,14 @@
 import Decimal from 'decimal.js';
+import {
+    computePeriodicRate,
+    addMonthsSafe,
+    parseIsoDateUTC,
+    formatIsoDateUTC,
+    getPaymentTimingFraction,
+    daysBetween,
+    computeDayCountFraction,
+    DayCountConvention,
+} from '../helpers';
 
 export interface AmortizationRow {
     period: number;
@@ -11,16 +21,37 @@ export interface AmortizationRow {
     openingRou: Decimal;
     depreciationExpense: Decimal;
     closingRou: Decimal;
+    isExemptExpense?: boolean;
+    straightLineExpense?: Decimal;
+    exchangeDifference?: Decimal;
+}
+
+export interface ScheduleOptions {
+    paymentDayOfMonth?: number | null;
+    /**
+     * Ind AS 116.32: If ownership transfers at end of lease or purchase option is reasonably
+     * certain, ROU asset is depreciated over the underlying asset's useful life (in periods)
+     * rather than the lease term.
+     */
+    usefulLifePeriods?: number | null;
+    /**
+     * When true (Ind AS 116.26), `initialLiability` already excludes the commencement-date
+     * advance payment `cashFlows[0]` (which was capitalized directly into `initialRou` per para 24(b)).
+     */
+    commencementPaymentExcludedFromLiability?: boolean;
+    /**
+     * For Short-Term or Low-Value Exempt Leases (Ind AS 116.5–6): recognizes straight-line
+     * lease expense with zero Liability and zero ROU Asset.
+     */
+    isExempt?: boolean;
 }
 
 /**
- * Generates an IFRS 16 compliant Amortization Schedule (Effective Interest Method).
- * 
- * @param initialLiability The starting present value of the lease
- * @param initialRou The starting Right-of-Use asset value
- * @param cashFlows Array of periodic lease payments (assuming payments in arrears for base logic)
- * @param annualDiscountRate The Incremental Borrowing Rate (IBR)
- * @param periodsPerYear Number of periods in a year (e.g., 12 for monthly)
+ * Generates an Ind AS 116 / IFRS 16 compliant Amortization Schedule:
+ * - Effective Interest Method for Lease Liability (exact two-stage compounding for MID & CUSTOM)
+ * - Straight-line depreciation for ROU Asset (respecting Ind AS 116.32 useful-life override)
+ * - Accurate period dating for BEGINNING (commencementDate) vs END/MID (end of period)
+ * - Short-term / low-value straight-line expense schedules when exempt
  */
 export function generateAmortizationSchedule(
     initialLiability: Decimal,
@@ -30,57 +61,122 @@ export function generateAmortizationSchedule(
     periodsPerYear: number = 12,
     commencementDate: string = new Date().toISOString().split('T')[0],
     paymentTiming: string = 'END',
-    ibrType: string = 'ANNUALISED'
+    ibrType: string = 'ANNUALISED',
+    options: ScheduleOptions = {}
 ): AmortizationRow[] {
     const schedule: AmortizationRow[] = [];
     const totalPeriods = cashFlows.length;
 
     if (totalPeriods === 0) return schedule;
 
-    const ratePerPeriod = ibrType === 'PERIOD_SPECIFIC'
-        ? new Decimal(annualDiscountRate).dividedBy(100)
-        : new Decimal(annualDiscountRate).dividedBy(100).dividedBy(periodsPerYear);
-    const periodicDepreciation = initialRou.dividedBy(totalPeriods);
+    const baseDate = parseIsoDateUTC(commencementDate);
+    const monthsPerPeriod = Math.round(12 / periodsPerYear);
+
+    // ── Exempt Lease Path (Ind AS 116.5–6: Short-Term or Low-Value) ──────────
+    if (options.isExempt) {
+        const totalPayments = cashFlows.reduce((s, cf) => s.plus(cf), new Decimal(0));
+        const straightLineExp = totalPayments.dividedBy(totalPeriods).toDecimalPlaces(4);
+
+        cashFlows.forEach((payment, index) => {
+            const period = index + 1;
+            const dateOffset = paymentTiming === 'BEGINNING' ? monthsPerPeriod * index : monthsPerPeriod * period;
+            const formattedDate = formatIsoDateUTC(addMonthsSafe(baseDate, dateOffset));
+            schedule.push({
+                period,
+                date: formattedDate,
+                openingLiability: new Decimal(0),
+                payment: new Decimal(payment).toDecimalPlaces(4),
+                interestExpense: new Decimal(0),
+                principalReduction: new Decimal(0),
+                closingLiability: new Decimal(0),
+                openingRou: new Decimal(0),
+                depreciationExpense: new Decimal(0),
+                closingRou: new Decimal(0),
+                isExemptExpense: true,
+                straightLineExpense: straightLineExp,
+            });
+        });
+        return schedule;
+    }
+
+    const ratePerPeriod = computePeriodicRate(annualDiscountRate, periodsPerYear, ibrType);
+    const timingFraction = getPaymentTimingFraction(paymentTiming, options.paymentDayOfMonth);
+
+    // Ind AS 116.32: Depreciate over useful life if ownership transfers or purchase option is reasonably certain
+    const depreciationPeriods =
+        options.usefulLifePeriods && options.usefulLifePeriods > 0
+            ? options.usefulLifePeriods
+            : totalPeriods;
+    const periodicDepreciation = initialRou.dividedBy(depreciationPeriods);
+
+    // Exact two-stage compound rates for intra-period payments (MID / CUSTOM)
+    const isIntraPeriod = paymentTiming === 'MID' || (paymentTiming === 'CUSTOM' && timingFraction > 0 && timingFraction < 1);
+    const prePaymentRate = isIntraPeriod
+        ? new Decimal(1).plus(ratePerPeriod).pow(timingFraction).minus(1)
+        : new Decimal(0);
+    const postPaymentRate = isIntraPeriod
+        ? new Decimal(1).plus(ratePerPeriod).pow(1 - timingFraction).minus(1)
+        : new Decimal(0);
 
     let currentLiability = new Decimal(initialLiability);
     let currentRou = new Decimal(initialRou);
-    let currentDate = new Date(commencementDate);
 
     cashFlows.forEach((payment, index) => {
         const period = index + 1;
         const paymentDec = new Decimal(payment);
 
-        // Calculate date for this period (assuming payment in arrears, date is end of period)
-        const periodDate = new Date(currentDate);
-        periodDate.setMonth(periodDate.getMonth() + (12 / periodsPerYear));
-        const formattedDate = periodDate.toISOString().split('T')[0];
-
-        // Advance current date for next iteration calculation
-        currentDate = new Date(periodDate);
-
-        // -- LEASE LIABILITY CALCULATION (Effective Interest Method) --
+        // Date convention:
+        //   BEGINNING -> payment due at start of period (Period 1 = commencementDate)
+        //   END/MID/CUSTOM -> period end date
+        const periodDate =
+            paymentTiming === 'BEGINNING'
+                ? addMonthsSafe(baseDate, monthsPerPeriod * index)
+                : addMonthsSafe(baseDate, monthsPerPeriod * period);
+        const formattedDate = formatIsoDateUTC(periodDate);
 
         let interestExpense: Decimal;
+        let liabilityPayment = paymentDec;
+
         if (paymentTiming === 'BEGINNING') {
-            const liabilityAfterPayment = currentLiability.minus(paymentDec);
-            const principalForInterest = liabilityAfterPayment.isNegative() ? new Decimal(0) : liabilityAfterPayment;
-            interestExpense = principalForInterest.times(ratePerPeriod).toDecimalPlaces(4);
-        } else if (paymentTiming === 'MID') {
-            const approxPrincipal = currentLiability.minus(paymentDec.dividedBy(2));
-            const principalForInterest = approxPrincipal.isNegative() ? new Decimal(0) : approxPrincipal;
-            interestExpense = principalForInterest.times(ratePerPeriod).toDecimalPlaces(4);
+            if (options.commencementPaymentExcludedFromLiability && index === 0) {
+                // Ind AS 116.26: Period 1 advance payment was paid at commencement (capitalized to ROU, NOT in liability).
+                // Liability accrues interest over Period 1 on the opening unpaid liability balance;
+                // no cash payment is deducted from liability in Period 1.
+                liabilityPayment = new Decimal(0);
+                interestExpense = currentLiability.times(ratePerPeriod).toDecimalPlaces(4);
+            } else if (options.commencementPaymentExcludedFromLiability) {
+                // Subsequent periods (index >= 1): payment at start of period reduces opening liability,
+                // then interest accrues on remaining balance for the period (except final period where closing = 0).
+                const afterPay = currentLiability.minus(paymentDec);
+                const principalForInterest = afterPay.isNegative() ? new Decimal(0) : afterPay;
+                interestExpense = principalForInterest.times(ratePerPeriod).toDecimalPlaces(4);
+            } else {
+                // Legacy annuity-due mode where Day-0 payment is inside initialLiability:
+                const liabilityAfterPayment = currentLiability.minus(paymentDec);
+                const principalForInterest = liabilityAfterPayment.isNegative() ? new Decimal(0) : liabilityAfterPayment;
+                interestExpense = principalForInterest.times(ratePerPeriod).toDecimalPlaces(4);
+            }
+        } else if (isIntraPeriod) {
+            // Exact two-stage compound interest for MID (f=0.5) and CUSTOM day (0 < f < 1):
+            // 1. Accrue from start of period to payment date: L * ((1+r)^f - 1)
+            // 2. Deduct payment at t = f
+            // 3. Accrue remaining balance from payment date to period end: L_after * ((1+r)^(1-f) - 1)
+            const firstHalfInterest = currentLiability.times(prePaymentRate);
+            const balanceAtPayment = currentLiability.plus(firstHalfInterest);
+            const balanceAfterPayment = balanceAtPayment.minus(paymentDec);
+            const secondHalfInterest = balanceAfterPayment.times(postPaymentRate);
+            interestExpense = firstHalfInterest.plus(secondHalfInterest).toDecimalPlaces(4);
         } else {
+            // Ordinary annuity (END / arrears): interest accrues on full opening balance
             interestExpense = currentLiability.times(ratePerPeriod).toDecimalPlaces(4);
         }
 
-        // Principal reduction is the cash payment minus the interest expense
-        const principalReduction = paymentDec.minus(interestExpense).toDecimalPlaces(4);
-
-        // Closing liability is reduced by the principal reduction
+        const principalReduction = liabilityPayment.minus(interestExpense).toDecimalPlaces(4);
         const closingLiability = currentLiability.minus(principalReduction).toDecimalPlaces(4);
 
-        // -- ROU ASSET AMORTIZATION (Straight Line Method) --
-        const closingRou = currentRou.minus(periodicDepreciation).toDecimalPlaces(4);
+        // ROU straight-line depreciation (capped so closing ROU never goes negative)
+        const depThisPeriod = Decimal.min(currentRou, periodicDepreciation).toDecimalPlaces(4);
+        const closingRou = currentRou.minus(depThisPeriod).toDecimalPlaces(4);
 
         schedule.push({
             period,
@@ -91,33 +187,151 @@ export function generateAmortizationSchedule(
             principalReduction,
             closingLiability,
             openingRou: currentRou.toDecimalPlaces(4),
-            depreciationExpense: periodicDepreciation.toDecimalPlaces(4),
-            closingRou
+            depreciationExpense: depThisPeriod,
+            closingRou,
         });
 
         currentLiability = closingLiability;
         currentRou = closingRou;
     });
 
-    // Handle rounding differences in the final period to ensure liability array bottoms out to exactly 0.
+    // Final-period rounding true-up (tight tolerance < 0.05 to absorb multi-period 4dp rounding without masking real math bugs)
     if (schedule.length > 0) {
         const lastPeriod = schedule[schedule.length - 1];
 
-        // If there's a tiny fractional remainder in the liability
-        const liabilityRemainder = lastPeriod.closingLiability.toNumber();
-        if (Math.abs(liabilityRemainder) > 0 && Math.abs(liabilityRemainder) < 5) {
-            lastPeriod.principalReduction = lastPeriod.principalReduction.plus(lastPeriod.closingLiability);
-            lastPeriod.interestExpense = lastPeriod.payment.minus(lastPeriod.principalReduction);
+        const liabilityRemainder = lastPeriod.closingLiability;
+        if (!liabilityRemainder.isZero() && liabilityRemainder.abs().lessThan(new Decimal('0.05'))) {
+            lastPeriod.principalReduction = lastPeriod.principalReduction.plus(liabilityRemainder).toDecimalPlaces(4);
+            // Keep interest non-negative for BEGINNING final period where closing balance is already paid off
+            const adjustedInterest = lastPeriod.interestExpense.minus(liabilityRemainder).toDecimalPlaces(4);
+            if (adjustedInterest.greaterThanOrEqualTo(0)) {
+                lastPeriod.interestExpense = adjustedInterest;
+            }
             lastPeriod.closingLiability = new Decimal(0);
         }
 
-        // If there's a tiny fractional remainder in ROU
-        const rouRemainder = lastPeriod.closingRou.toNumber();
-        if (Math.abs(rouRemainder) > 0 && Math.abs(rouRemainder) < 1) {
-            lastPeriod.depreciationExpense = lastPeriod.depreciationExpense.plus(lastPeriod.closingRou);
-            lastPeriod.closingRou = new Decimal(0);
+        // Only true-up ROU to 0 when depreciation period equals lease term
+        if (depreciationPeriods === totalPeriods) {
+            const rouRemainder = lastPeriod.closingRou;
+            if (!rouRemainder.isZero() && rouRemainder.abs().lessThan(new Decimal('0.05'))) {
+                lastPeriod.depreciationExpense = lastPeriod.depreciationExpense.plus(rouRemainder).toDecimalPlaces(4);
+                lastPeriod.closingRou = new Decimal(0);
+            }
         }
     }
 
     return schedule;
+}
+
+// ─── Calendar-Month / Broken-Period Pro-Rata Accrual Engine ──────────────────
+
+export interface CalendarAccrualRow {
+    month: string;              // 'YYYY-MM'
+    periodStart: string;        // 'YYYY-MM-DD'
+    periodEnd: string;          // 'YYYY-MM-DD'
+    daysInSlice: number;
+    openingLiability: Decimal;
+    payment: Decimal;
+    accruedInterest: Decimal;
+    closingLiability: Decimal;
+    openingRou: Decimal;
+    depreciation: Decimal;
+    closingRou: Decimal;
+}
+
+/**
+ * Generates exact calendar-month-end accrual slices for mid-month commencements
+ * (e.g., commencement 2026-03-15 -> slice 1 is 2026-03-15 to 2026-03-31 so FY 2025-26
+ * captures exact 17-day interest & depreciation under Ind AS 116 / Ind AS 34).
+ */
+export function generateCalendarMonthlyAccrualSchedule(
+    initialLiability: Decimal,
+    initialRou: Decimal,
+    cashFlows: number[],
+    annualDiscountRate: number,
+    periodsPerYear: number = 12,
+    commencementDate: string,
+    paymentTiming: string = 'END',
+    dayCount: DayCountConvention = 'ACTUAL_365'
+): CalendarAccrualRow[] {
+    if (cashFlows.length === 0) return [];
+
+    const start = parseIsoDateUTC(commencementDate);
+    const monthsPerPeriod = Math.round(12 / periodsPerYear);
+    const leaseEnd = addMonthsSafe(start, monthsPerPeriod * cashFlows.length);
+    const totalLeaseDays = Math.max(1, daysBetween(start, leaseEnd));
+    const annualRateDec = new Decimal(annualDiscountRate).dividedBy(100);
+
+    // Map payment dates -> total payment due on that date
+    const paymentByDate = new Map<string, Decimal>();
+    cashFlows.forEach((cf, idx) => {
+        const payDate =
+            paymentTiming === 'BEGINNING'
+                ? addMonthsSafe(start, monthsPerPeriod * idx)
+                : addMonthsSafe(start, monthsPerPeriod * (idx + 1));
+        const key = formatIsoDateUTC(payDate);
+        paymentByDate.set(key, (paymentByDate.get(key) || new Decimal(0)).plus(cf));
+    });
+
+    const rows: CalendarAccrualRow[] = [];
+    let cursor = start;
+    let currentLiab = new Decimal(initialLiability);
+    let currentRou = new Decimal(initialRou);
+
+    while (cursor < leaseEnd) {
+        const y = cursor.getUTCFullYear();
+        const m = cursor.getUTCMonth();
+        const monthEnd = new Date(Date.UTC(y, m + 1, 0));
+        const sliceEnd = monthEnd < leaseEnd ? monthEnd : leaseEnd;
+        const sliceEndExclusive = new Date(Date.UTC(sliceEnd.getUTCFullYear(), sliceEnd.getUTCMonth(), sliceEnd.getUTCDate() + 1));
+        const nextCursor = sliceEnd < leaseEnd ? sliceEndExclusive : leaseEnd;
+
+        const daysInSlice = Math.max(1, daysBetween(cursor, nextCursor));
+        const yearFrac = computeDayCountFraction(cursor, nextCursor, dayCount);
+
+        // Sum any payments falling in [cursor, sliceEnd]
+        let slicePayment = new Decimal(0);
+        for (const [pDateStr, amt] of paymentByDate.entries()) {
+            const pd = parseIsoDateUTC(pDateStr);
+            if (pd >= cursor && pd <= sliceEnd) {
+                slicePayment = slicePayment.plus(amt);
+                paymentByDate.delete(pDateStr);
+            }
+        }
+
+        // Continuous/compound interest accrual for the exact day-count fraction
+        const sliceRate = new Decimal(1).plus(annualRateDec).pow(yearFrac).minus(1);
+        const principalBase =
+            paymentTiming === 'BEGINNING'
+                ? Decimal.max(0, currentLiab.minus(slicePayment))
+                : currentLiab;
+        const accruedInterest = principalBase.times(sliceRate).toDecimalPlaces(4);
+        const closingLiab = Decimal.max(0, currentLiab.plus(accruedInterest).minus(slicePayment)).toDecimalPlaces(4);
+
+        const sliceDep =
+            nextCursor >= leaseEnd
+                ? currentRou.toDecimalPlaces(4)
+                : initialRou.times(daysInSlice).dividedBy(totalLeaseDays).toDecimalPlaces(4);
+        const closingRou = Decimal.max(0, currentRou.minus(sliceDep)).toDecimalPlaces(4);
+
+        rows.push({
+            month: `${y}-${String(m + 1).padStart(2, '0')}`,
+            periodStart: formatIsoDateUTC(cursor),
+            periodEnd: formatIsoDateUTC(sliceEnd),
+            daysInSlice,
+            openingLiability: currentLiab.toDecimalPlaces(4),
+            payment: slicePayment.toDecimalPlaces(4),
+            accruedInterest,
+            closingLiability: closingLiab,
+            openingRou: currentRou.toDecimalPlaces(4),
+            depreciation: sliceDep,
+            closingRou,
+        });
+
+        currentLiab = closingLiab;
+        currentRou = closingRou;
+        cursor = nextCursor;
+    }
+
+    return rows;
 }

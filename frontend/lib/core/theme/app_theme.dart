@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 
 class AppTheme {
   // A clean, strictly professional minimalist palette
@@ -12,7 +11,16 @@ class AppTheme {
       colorSchemeSeed: _primary,
       brightness: Brightness.light,
       scaffoldBackgroundColor: _bg,
-      textTheme: GoogleFonts.interTextTheme(ThemeData.light().textTheme),
+      textTheme: ThemeData.light().textTheme.apply(
+        fontFamily: 'Inter',
+        fontFamilyFallback: const [
+          '-apple-system',
+          'BlinkMacSystemFont',
+          'Segoe UI',
+          'Roboto',
+          'sans-serif',
+        ],
+      ),
 
       appBarTheme: const AppBarTheme(
         backgroundColor: _bg,

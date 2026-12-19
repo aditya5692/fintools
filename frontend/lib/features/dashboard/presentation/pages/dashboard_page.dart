@@ -3,7 +3,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:fl_chart/fl_chart.dart';
 import '../../../../core/providers/user_provider.dart';
+import '../../../../core/widgets/responsive_widgets.dart';
 import '../../../lease_contracts/providers/lease_contracts_provider.dart';
+import '../../../onboarding/getting_started_card.dart';
 import 'package:intl/intl.dart';
 
 class DashboardPage extends ConsumerStatefulWidget {
@@ -33,7 +35,9 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
     if (fySetting == 'January 1') {
       return DateTime(start.year, 12, 31);
     }
-    return DateTime(start.year + 1, start.month - 1, 31);
+    // Day 0 of `start.month` in `start.year + 1` yields the exact last calendar day
+    // of the preceding month (e.g., March 31 for April 1 FY, June 30 for July 1 FY).
+    return DateTime(start.year + 1, start.month, 0);
   }
 
   String _formatFY(int year, String fySetting) {
@@ -171,13 +175,16 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
     ];
 
     return SingleChildScrollView(
-      padding: const EdgeInsets.all(32.0),
+      padding: responsivePagePadding(context),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // Header
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 16,
+            runSpacing: 16,
             children: [
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -185,13 +192,14 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                   const Text(
                     'Financial Dashboard',
                     style: TextStyle(
-                      fontSize: 28,
+                      fontSize: 26,
                       fontWeight: FontWeight.bold,
                       color: Color(0xFF0F172A),
                     ),
                   ),
                   const SizedBox(height: 4),
-                  Row(
+                  Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       const Text(
                         'Metrics aggregated for ',
@@ -234,6 +242,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                   ),
                   const SizedBox(height: 4),
                   Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
                       const Icon(
                         Icons.schedule,
@@ -253,7 +262,9 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                   ),
                 ],
               ),
-              Row(
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
                 children: [
                   OutlinedButton.icon(
                     onPressed: () => context.go('/settings'),
@@ -268,7 +279,6 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 12),
                   ElevatedButton.icon(
                     onPressed: () => context.go('/contracts'),
                     icon: const Icon(Icons.add, size: 18),
@@ -279,10 +289,16 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
             ],
           ),
 
-          const SizedBox(height: 32),
+          const SizedBox(height: 24),
 
-          // KPI Cards
-          Row(
+          const GettingStartedCard(),
+          const UpcomingLeaseEventsCard(),
+
+          // Responsive KPI Cards (4 -> 2 -> 1 cols)
+          ResponsiveGrid(
+            desktopCols: 4,
+            tabletCols: 2,
+            mobileCols: 1,
             children: [
               _KPICard(
                 title: 'Total Lease Expense (P&L)',
@@ -291,7 +307,6 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                 icon: Icons.account_balance_wallet_outlined,
                 color: const Color(0xFF0F172A),
               ),
-              const SizedBox(width: 16),
               _KPICard(
                 title: 'Total Lease Payments',
                 value: formatAmt(totalLeasePayments),
@@ -299,7 +314,6 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                 icon: Icons.payment_outlined,
                 color: const Color(0xFF4F46E5),
               ),
-              const SizedBox(width: 16),
               _KPICard(
                 title: 'Interest Cost',
                 value: formatAmt(totalInterestCost),
@@ -307,7 +321,6 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                 icon: Icons.percent_outlined,
                 color: const Color(0xFFF59E0B),
               ),
-              const SizedBox(width: 16),
               _KPICard(
                 title: 'Depreciation',
                 value: formatAmt(totalDepreciation),
@@ -375,8 +388,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
           // Contracts Table
           _SectionCard(
             title: 'Recently Active Contracts',
-            child: SizedBox(
-              width: double.infinity,
+            child: ScrollableDataTable(
               child: DataTable(
                 headingRowColor: WidgetStateProperty.all(
                   const Color(0xFFF8FAFC),
@@ -481,15 +493,14 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
       padding: const EdgeInsets.only(top: 16.0),
       child: Column(
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
+          Wrap(
+            alignment: WrapAlignment.end,
+            spacing: 16,
+            runSpacing: 8,
             children: [
               _buildLegendItem(const Color(0xFF4F46E5), 'Lease Payments'),
-              const SizedBox(width: 16),
               _buildLegendItem(const Color(0xFF0F172A), 'Lease Expenses'),
-              const SizedBox(width: 16),
               _buildLegendItem(const Color(0xFFF59E0B), 'Interest Cost'),
-              const SizedBox(width: 16),
               _buildLegendItem(const Color(0xFF10B981), 'Depreciation'),
             ],
           ),
@@ -688,8 +699,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
     final bucketCount = payments.length;
     final NumberFormat numFmt = NumberFormat.decimalPattern();
 
-    return SizedBox(
-      width: double.infinity,
+    return ScrollableDataTable(
       child: DataTable(
         headingRowColor: WidgetStateProperty.all(const Color(0xFFF8FAFC)),
         headingTextStyle: const TextStyle(
@@ -787,9 +797,8 @@ class _KPICard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.all(20),
+    return Container(
+      padding: const EdgeInsets.all(20),
         decoration: BoxDecoration(
           color: Colors.white,
           borderRadius: BorderRadius.circular(12),
@@ -836,8 +845,7 @@ class _KPICard extends StatelessWidget {
             ),
           ],
         ),
-      ),
-    );
+      );
   }
 }
 

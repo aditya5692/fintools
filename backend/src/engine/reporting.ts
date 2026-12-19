@@ -1,17 +1,23 @@
 import Decimal from 'decimal.js';
+import { FREQ_MAP, parseIsoDateUTC, computeElapsedPeriods } from '../helpers';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
-interface ScheduleRow {
+export interface ScheduleRow {
     period: number;
     date?: string;
     openingBalance: number;
     payment: number;
     interest: number;
+    principalReduction?: number;
     closingBalance: number;
     openingRou?: number;
     depreciation?: number;
     closingRou?: number;
+    isExemptExpense?: boolean;
+    straightLineExpense?: number;
+    isTerminationRow?: boolean;
+    exchangeDifference?: number;
 }
 
 export interface MaturityAnalysis {
@@ -25,51 +31,111 @@ export interface MaturityAnalysis {
     year5: number;
     year6Plus: number;
     totalUndiscountedLeasePayments: number;
+    lessFutureFinanceCharges: number;
+    presentValueOfLeaseLiability: number;
 }
 
-interface LeaseForReporting {
+export interface AssetClassRollForward {
+    assetClass: string;
+    leaseCount: number;
+    openingRou: number;
+    additions: number;
+    modifications: number;
+    depreciationForPeriod: number;
+    impairmentForPeriod: number;
+    derecognitions: number;
+    closingRou: number;
+}
+
+export interface LiabilityMovementReconciliation {
+    openingLiability: number;
+    additions: number;
+    interestAccretion: number;
+    modifications: number;
+    fxTranslationDifference: number;
+    cashPayments: number;
+    terminationsDerecognized: number;
+    closingLiability: number;
+}
+
+export interface CashFlowDisclosure {
+    totalCashOutflowForLeases: number;
+    principalPaidFinancing: number;
+    interestPaidFinancing: number;
+    shortTermAndLowValueOperating: number;
+    variableLeasePaymentsOperating: number;
+}
+
+export interface LeaseForReporting {
     id: string;
     title: string;
+    scope?: string;                 // PROPERTY, VEHICLE, EQUIPMENT, OTHER
+    status?: string;                // ACTIVE, MODIFIED, TERMINATED, DRAFT
+    paymentFrequency?: string;      // MONTHLY, QUARTERLY, SEMI_ANNUAL, ANNUAL
     termMonths: number;
     monthlyPayment: number;
     discountRate: number;
     initialLiability: number;
     initialROU: number;
-    commencementDate?: string;   // ISO date string
-    taxRate?: number;            // e.g. 25.0 for 25%
+    commencementDate?: string;      // ISO date string
+    taxRate?: number;               // e.g. 25.0 for 25%
+    isExempt?: boolean;
+    exemptionType?: 'NONE' | 'SHORT_TERM' | 'LOW_VALUE';
+    variableLeaseExpenseForPeriod?: number;
+    subleaseIncomeForPeriod?: number;
+    impairmentForPeriod?: number;
+    modificationAdjustmentForPeriod?: number;
     schedule: ScheduleRow[];
 }
 
 export interface LeaseReportDetail {
     id: string;
     title: string;
+    scope: string;
     commencementDate: string;
+    paymentFrequency: string;
     discountRate: number;
     termMonths: number;
-    reportingPeriod: number;            // 1-indexed period matching reporting date
+    reportingPeriod: number;
     openingLiability: number;
     closingLiability: number;
+    currentLeaseLiability: number;
+    nonCurrentLeaseLiability: number;
     interestForPeriod: number;
     paymentForPeriod: number;
+    principalPaidForPeriod: number;
     openingROU: number;
     closingROU: number;
     depreciationForPeriod: number;
     cumulativeInterest: number;
     cumulativeDepreciation: number;
-    isExpired: boolean;                  // true if reporting date is beyond lease end
+    isExpired: boolean;
+    isNotYetCommenced: boolean;
+    isExempt: boolean;
+    exemptionType: string;
+    shortTermLeaseExpense: number;
+    lowValueLeaseExpense: number;
+    remainingTermMonths: number;
+    uncommencedCommitment: number;
     maturityAnalysis: MaturityAnalysis;
-    temporaryTimingDifference: number;   // ROU Asset - Lease Liability
     deferredTaxAsset: number;
     deferredTaxLiability: number;
+    netDeferredTax: number;
+    temporaryTimingDifference: number;
 }
 
 export interface ReportingSummary {
     reportingDate: string;
+    periodStartDate?: string;
     totalLeases: number;
     activeLeases: number;
     expiredLeases: number;
+    notYetCommencedLeases: number;
+    exemptLeases: number;
     totalOpeningLiability: number;
     totalClosingLiability: number;
+    totalCurrentLeaseLiability: number;
+    totalNonCurrentLeaseLiability: number;
     totalInterestForPeriod: number;
     totalPaymentForPeriod: number;
     totalOpeningROU: number;
@@ -77,10 +143,22 @@ export interface ReportingSummary {
     totalDepreciationForPeriod: number;
     totalCumulativeInterest: number;
     totalCumulativeDepreciation: number;
+    totalShortTermLeaseExpense: number;
+    totalLowValueLeaseExpense: number;
+    totalVariableLeaseExpense: number;
+    totalSubleaseIncome: number;
+    totalUncommencedLeaseCommitments: number; // Ind AS 116.59(b)(iv)
+    weightedAverageRemainingTermYears: number;
+    weightedAverageDiscountRate: number;
     totalMaturityAnalysis: MaturityAnalysis;
-    totalTemporaryTimingDifference: number;
+    rouRollForwardByAssetClass: AssetClassRollForward[];
+    liabilityReconciliation: LiabilityMovementReconciliation;
+    cashFlowDisclosure: CashFlowDisclosure;
+    // Ind AS 12 / IAS 12 (Gross DTA & DTL + Net)
     totalDeferredTaxAsset: number;
     totalDeferredTaxLiability: number;
+    netDeferredTax: number;
+    totalTemporaryTimingDifference: number;
 }
 
 export interface ReportingResult {
@@ -88,184 +166,554 @@ export interface ReportingResult {
     leaseDetails: LeaseReportDetail[];
 }
 
-// ─── Reporting Engine ────────────────────────────────────────────────────────
+// ─── Reporting Engine (Ind AS 116.47–60, Schedule III, Ind AS 7, Ind AS 12) ──
 
 /**
- * Generates a reporting snapshot at a given date for a portfolio of leases.
- * For each lease, determines which period matches the reporting date based on
- * the commencement date, and extracts the schedule data at that point.
+ * Generates an Ind AS 116 / IFRS 16 statutory reporting & disclosure pack as of `reportingDate`,
+ * optionally aggregating P&L and roll-forward movements across `[periodStartDate, reportingDate]`.
  */
 export function generateReportingSnapshot(
     reportingDate: string,
-    leases: LeaseForReporting[]
+    leases: LeaseForReporting[],
+    periodStartDate?: string
 ): ReportingResult {
-    const repDate = new Date(reportingDate);
+    const repDate = parseIsoDateUTC(reportingDate);
+    const periodStart = periodStartDate ? parseIsoDateUTC(periodStartDate) : null;
     const leaseDetails: LeaseReportDetail[] = [];
 
     for (const lease of leases) {
-        const detail = computeLeaseAtDate(repDate, lease);
-        leaseDetails.push(detail);
+        if (lease.status === 'DRAFT') continue;
+        leaseDetails.push(computeLeaseAtDate(repDate, periodStart, lease));
     }
 
-    // Aggregate summary
-    const activeLeases = leaseDetails.filter(d => !d.isExpired);
+    const sum = (items: number[]): number =>
+        items.reduce((acc, val) => acc.plus(new Decimal(val || 0)), new Decimal(0)).toDecimalPlaces(2).toNumber();
+
+    const activeLeases = leaseDetails.filter(d => !d.isExpired && !d.isNotYetCommenced && !d.isExempt);
+    const notYetCommencedLeases = leaseDetails.filter(d => d.isNotYetCommenced);
+    const exemptLeases = leaseDetails.filter(d => d.isExempt);
+
+    const totalClosingLiability = sum(leaseDetails.map(d => d.closingLiability));
+    const totalClosingROU = sum(leaseDetails.map(d => d.closingROU));
+    const totalCurrentLeaseLiability = sum(leaseDetails.map(d => d.currentLeaseLiability));
+    const totalNonCurrentLeaseLiability = sum(leaseDetails.map(d => d.nonCurrentLeaseLiability));
+
+    // Weighted-average remaining term (years) & IBR (%) weighted by Closing Lease Liability
+    let weightedTermNum = new Decimal(0);
+    let weightedIbrNum = new Decimal(0);
+    let weightDenom = new Decimal(0);
+    for (const d of leaseDetails) {
+        if (d.closingLiability > 0) {
+            const w = new Decimal(d.closingLiability);
+            weightedTermNum = weightedTermNum.plus(w.times(d.remainingTermMonths / 12));
+            weightedIbrNum = weightedIbrNum.plus(w.times(d.discountRate));
+            weightDenom = weightDenom.plus(w);
+        }
+    }
+    const weightedAverageRemainingTermYears = weightDenom.greaterThan(0)
+        ? weightedTermNum.dividedBy(weightDenom).toDecimalPlaces(2).toNumber()
+        : 0;
+    const weightedAverageDiscountRate = weightDenom.greaterThan(0)
+        ? weightedIbrNum.dividedBy(weightDenom).toDecimalPlaces(2).toNumber()
+        : 0;
+
+    // ROU Asset Roll-Forward grouped by Asset Class (Ind AS 116.53(a), (h), (j) & Schedule III)
+    const classMap = new Map<string, AssetClassRollForward>();
+    for (const d of leaseDetails) {
+        if (d.isExempt || d.isNotYetCommenced) continue;
+        const leaseOrig = leases.find(l => l.id === d.id);
+        const cls = d.scope || 'OTHER';
+        if (!classMap.has(cls)) {
+            classMap.set(cls, {
+                assetClass: cls,
+                leaseCount: 0,
+                openingRou: 0,
+                additions: 0,
+                modifications: 0,
+                depreciationForPeriod: 0,
+                impairmentForPeriod: 0,
+                derecognitions: 0,
+                closingRou: 0,
+            });
+        }
+        const bucket = classMap.get(cls)!;
+        bucket.leaseCount += 1;
+
+        const isNewInPeriod = periodStart != null && parseIsoDateUTC(d.commencementDate) >= periodStart;
+        if (isNewInPeriod) {
+            bucket.additions = round2(bucket.additions + (leaseOrig?.initialROU ?? d.openingROU));
+        } else {
+            bucket.openingRou = round2(bucket.openingRou + d.openingROU);
+        }
+        bucket.modifications = round2(bucket.modifications + (leaseOrig?.modificationAdjustmentForPeriod || 0));
+        bucket.depreciationForPeriod = round2(bucket.depreciationForPeriod + d.depreciationForPeriod);
+        bucket.impairmentForPeriod = round2(bucket.impairmentForPeriod + (leaseOrig?.impairmentForPeriod || 0));
+        bucket.closingRou = round2(bucket.closingRou + d.closingROU);
+    }
+
+    // Lease Liability Movement Reconciliation (Ind AS 7.44A)
+    let liabOpening = new Decimal(0);
+    let liabAdditions = new Decimal(0);
+    let liabModifications = new Decimal(0);
+    let liabFx = new Decimal(0);
+    let liabTerminations = new Decimal(0);
+
+    for (const d of leaseDetails) {
+        if (d.isExempt || d.isNotYetCommenced) continue;
+        const leaseOrig = leases.find(l => l.id === d.id);
+        const isNewInPeriod = periodStart != null && parseIsoDateUTC(d.commencementDate) >= periodStart;
+        if (isNewInPeriod) {
+            liabAdditions = liabAdditions.plus(leaseOrig?.initialLiability ?? d.openingLiability);
+        } else {
+            liabOpening = liabOpening.plus(d.openingLiability);
+        }
+        liabModifications = liabModifications.plus(leaseOrig?.modificationAdjustmentForPeriod || 0);
+        const fxSum = (leaseOrig?.schedule || [])
+            .filter(r => isRowInRange(r, repDate, periodStart))
+            .reduce((acc, r) => acc.plus(r.exchangeDifference || 0), new Decimal(0));
+        liabFx = liabFx.plus(fxSum);
+
+        const termRow = (leaseOrig?.schedule || []).find(r => r.isTerminationRow && isRowInRange(r, repDate, periodStart));
+        if (termRow) {
+            liabTerminations = liabTerminations.plus(termRow.openingBalance || 0);
+        }
+    }
+
+    const totalInterestForPeriod = sum(leaseDetails.map(d => d.interestForPeriod));
+    const totalPaymentForPeriod = sum(leaseDetails.map(d => d.paymentForPeriod));
+    const totalPrincipalPaid = sum(leaseDetails.map(d => d.principalPaidForPeriod));
+    const totalShortTermLeaseExpense = sum(leaseDetails.map(d => d.shortTermLeaseExpense));
+    const totalLowValueLeaseExpense = sum(leaseDetails.map(d => d.lowValueLeaseExpense));
+    const totalVariableLeaseExpense = sum(leases.map(l => l.variableLeaseExpenseForPeriod || 0));
+    const totalSubleaseIncome = sum(leases.map(l => l.subleaseIncomeForPeriod || 0));
+
+    const totalUndiscounted = sum(leaseDetails.map(d => d.maturityAnalysis.totalUndiscountedLeasePayments));
+    const totalFutureFinanceCharges = round2(Math.max(0, totalUndiscounted - totalClosingLiability));
+
+    const totalDeferredTaxAsset = sum(leaseDetails.map(d => d.deferredTaxAsset));
+    const totalDeferredTaxLiability = sum(leaseDetails.map(d => d.deferredTaxLiability));
+    const netDeferredTax = round2(totalDeferredTaxAsset - totalDeferredTaxLiability);
+    const totalTemporaryTimingDifference = round2(totalClosingLiability - totalClosingROU);
+
     const summary: ReportingSummary = {
         reportingDate,
+        ...(periodStartDate ? { periodStartDate } : {}),
         totalLeases: leaseDetails.length,
         activeLeases: activeLeases.length,
-        expiredLeases: leaseDetails.length - activeLeases.length,
-        totalOpeningLiability: round(leaseDetails.reduce((s, d) => s + d.openingLiability, 0)),
-        totalClosingLiability: round(leaseDetails.reduce((s, d) => s + d.closingLiability, 0)),
-        totalInterestForPeriod: round(leaseDetails.reduce((s, d) => s + d.interestForPeriod, 0)),
-        totalPaymentForPeriod: round(leaseDetails.reduce((s, d) => s + d.paymentForPeriod, 0)),
-        totalOpeningROU: round(leaseDetails.reduce((s, d) => s + d.openingROU, 0)),
-        totalClosingROU: round(leaseDetails.reduce((s, d) => s + d.closingROU, 0)),
-        totalDepreciationForPeriod: round(leaseDetails.reduce((s, d) => s + d.depreciationForPeriod, 0)),
-        totalCumulativeInterest: round(leaseDetails.reduce((s, d) => s + d.cumulativeInterest, 0)),
-        totalCumulativeDepreciation: round(leaseDetails.reduce((s, d) => s + d.cumulativeDepreciation, 0)),
-        totalTemporaryTimingDifference: round(leaseDetails.reduce((s, d) => s + d.temporaryTimingDifference, 0)),
-        totalDeferredTaxAsset: round(leaseDetails.reduce((s, d) => s + d.deferredTaxAsset, 0)),
-        totalDeferredTaxLiability: round(leaseDetails.reduce((s, d) => s + d.deferredTaxLiability, 0)),
+        expiredLeases: leaseDetails.filter(d => d.isExpired).length,
+        notYetCommencedLeases: notYetCommencedLeases.length,
+        exemptLeases: exemptLeases.length,
+        totalOpeningLiability: sum(leaseDetails.map(d => d.openingLiability)),
+        totalClosingLiability,
+        totalCurrentLeaseLiability,
+        totalNonCurrentLeaseLiability,
+        totalInterestForPeriod,
+        totalPaymentForPeriod,
+        totalOpeningROU: sum(leaseDetails.map(d => d.openingROU)),
+        totalClosingROU,
+        totalDepreciationForPeriod: sum(leaseDetails.map(d => d.depreciationForPeriod)),
+        totalCumulativeInterest: sum(leaseDetails.map(d => d.cumulativeInterest)),
+        totalCumulativeDepreciation: sum(leaseDetails.map(d => d.cumulativeDepreciation)),
+        totalShortTermLeaseExpense,
+        totalLowValueLeaseExpense,
+        totalVariableLeaseExpense,
+        totalSubleaseIncome,
+        totalUncommencedLeaseCommitments: sum(leaseDetails.map(d => d.uncommencedCommitment)),
+        weightedAverageRemainingTermYears,
+        weightedAverageDiscountRate,
         totalMaturityAnalysis: {
-            lessThanOneYear: round(leaseDetails.reduce((s, d) => s + d.maturityAnalysis.lessThanOneYear, 0)),
-            oneToFiveYears: round(leaseDetails.reduce((s, d) => s + d.maturityAnalysis.oneToFiveYears, 0)),
-            moreThanFiveYears: round(leaseDetails.reduce((s, d) => s + d.maturityAnalysis.moreThanFiveYears, 0)),
-            year1: round(leaseDetails.reduce((s, d) => s + d.maturityAnalysis.year1, 0)),
-            year2: round(leaseDetails.reduce((s, d) => s + d.maturityAnalysis.year2, 0)),
-            year3: round(leaseDetails.reduce((s, d) => s + d.maturityAnalysis.year3, 0)),
-            year4: round(leaseDetails.reduce((s, d) => s + d.maturityAnalysis.year4, 0)),
-            year5: round(leaseDetails.reduce((s, d) => s + d.maturityAnalysis.year5, 0)),
-            year6Plus: round(leaseDetails.reduce((s, d) => s + d.maturityAnalysis.year6Plus, 0)),
-            totalUndiscountedLeasePayments: round(leaseDetails.reduce((s, d) => s + d.maturityAnalysis.totalUndiscountedLeasePayments, 0))
-        }
+            lessThanOneYear: sum(leaseDetails.map(d => d.maturityAnalysis.lessThanOneYear)),
+            oneToFiveYears: sum(leaseDetails.map(d => d.maturityAnalysis.oneToFiveYears)),
+            moreThanFiveYears: sum(leaseDetails.map(d => d.maturityAnalysis.moreThanFiveYears)),
+            year1: sum(leaseDetails.map(d => d.maturityAnalysis.year1)),
+            year2: sum(leaseDetails.map(d => d.maturityAnalysis.year2)),
+            year3: sum(leaseDetails.map(d => d.maturityAnalysis.year3)),
+            year4: sum(leaseDetails.map(d => d.maturityAnalysis.year4)),
+            year5: sum(leaseDetails.map(d => d.maturityAnalysis.year5)),
+            year6Plus: sum(leaseDetails.map(d => d.maturityAnalysis.year6Plus)),
+            totalUndiscountedLeasePayments: totalUndiscounted,
+            lessFutureFinanceCharges: totalFutureFinanceCharges,
+            presentValueOfLeaseLiability: totalClosingLiability,
+        },
+        rouRollForwardByAssetClass: Array.from(classMap.values()),
+        liabilityReconciliation: {
+            openingLiability: liabOpening.toDecimalPlaces(2).toNumber(),
+            additions: liabAdditions.toDecimalPlaces(2).toNumber(),
+            interestAccretion: totalInterestForPeriod,
+            modifications: liabModifications.toDecimalPlaces(2).toNumber(),
+            fxTranslationDifference: liabFx.toDecimalPlaces(2).toNumber(),
+            cashPayments: totalPaymentForPeriod,
+            terminationsDerecognized: liabTerminations.toDecimalPlaces(2).toNumber(),
+            closingLiability: totalClosingLiability,
+        },
+        cashFlowDisclosure: {
+            totalCashOutflowForLeases: round2(
+                totalPaymentForPeriod + totalShortTermLeaseExpense + totalLowValueLeaseExpense + totalVariableLeaseExpense
+            ),
+            principalPaidFinancing: totalPrincipalPaid,
+            interestPaidFinancing: totalInterestForPeriod,
+            shortTermAndLowValueOperating: round2(totalShortTermLeaseExpense + totalLowValueLeaseExpense),
+            variableLeasePaymentsOperating: totalVariableLeaseExpense,
+        },
+        totalDeferredTaxAsset,
+        totalDeferredTaxLiability,
+        netDeferredTax,
+        totalTemporaryTimingDifference,
     };
 
     return { summary, leaseDetails };
 }
 
-// ─── Helpers ─────────────────────────────────────────────────────────────────
+// ─── Per-Lease Computation ───────────────────────────────────────────────────
 
-function computeLeaseAtDate(repDate: Date, lease: LeaseForReporting): LeaseReportDetail {
-    const commDate = lease.commencementDate ? new Date(lease.commencementDate) : new Date();
-    const schedule = lease.schedule;
+function isRowInRange(row: ScheduleRow, repDate: Date, periodStart: Date | null): boolean {
+    if (!row.date) return false;
+    const d = parseIsoDateUTC(row.date);
+    if (periodStart) {
+        return d >= periodStart && d <= repDate;
+    }
+    return d.getUTCFullYear() === repDate.getUTCFullYear() && d.getUTCMonth() === repDate.getUTCMonth();
+}
 
-    // Determine reporting period (1-indexed)
-    const monthsPassed = (repDate.getFullYear() - commDate.getFullYear()) * 12
-        + (repDate.getMonth() - commDate.getMonth());
+function emptyMaturity(): MaturityAnalysis {
+    return {
+        lessThanOneYear: 0,
+        oneToFiveYears: 0,
+        moreThanFiveYears: 0,
+        year1: 0,
+        year2: 0,
+        year3: 0,
+        year4: 0,
+        year5: 0,
+        year6Plus: 0,
+        totalUndiscountedLeasePayments: 0,
+        lessFutureFinanceCharges: 0,
+        presentValueOfLeaseLiability: 0,
+    };
+}
 
-    const isExpired = monthsPassed > lease.termMonths || monthsPassed < 0;
+function computeLeaseAtDate(
+    repDate: Date,
+    periodStart: Date | null,
+    lease: LeaseForReporting
+): LeaseReportDetail {
+    const commDate = lease.commencementDate ? parseIsoDateUTC(lease.commencementDate) : new Date();
+    const commIso = lease.commencementDate ? lease.commencementDate.split('T')[0] : commDate.toISOString().split('T')[0];
+    const paymentFrequency = lease.paymentFrequency || 'MONTHLY';
+    const periodsPerYear = FREQ_MAP[paymentFrequency] || 12;
+    const monthsPerPeriod = Math.round(12 / periodsPerYear);
+    const schedule = lease.schedule || [];
+    const scope = lease.scope || 'OTHER';
+    const isExempt = Boolean(lease.isExempt) || (schedule.length > 0 && Boolean(schedule[0].isExemptExpense));
+    const exemptionType = lease.exemptionType || (isExempt ? 'SHORT_TERM' : 'NONE');
 
-    // Clamp to valid range
-    let reportingPeriod: number;
-    if (monthsPassed <= 0) {
-        reportingPeriod = 1;
-    } else if (monthsPassed > lease.termMonths) {
-        reportingPeriod = lease.termMonths;
-    } else {
-        reportingPeriod = monthsPassed;
+    // ── CASE 1: Pre-Commencement Lease (Ind AS 116.22 & 59(b)(iv)) ───────────
+    // Strictly ZERO on Balance Sheet before commencement; undiscounted sum disclosed as commitment.
+    if (repDate < commDate) {
+        const commitment = schedule.reduce((acc, r) => acc.plus(r.payment || 0), new Decimal(0)).toDecimalPlaces(2).toNumber();
+        return {
+            id: lease.id,
+            title: lease.title,
+            scope,
+            commencementDate: commIso,
+            paymentFrequency,
+            discountRate: lease.discountRate,
+            termMonths: lease.termMonths,
+            reportingPeriod: 0,
+            openingLiability: 0,
+            closingLiability: 0,
+            currentLeaseLiability: 0,
+            nonCurrentLeaseLiability: 0,
+            interestForPeriod: 0,
+            paymentForPeriod: 0,
+            principalPaidForPeriod: 0,
+            openingROU: 0,
+            closingROU: 0,
+            depreciationForPeriod: 0,
+            cumulativeInterest: 0,
+            cumulativeDepreciation: 0,
+            isExpired: false,
+            isNotYetCommenced: true,
+            isExempt,
+            exemptionType,
+            shortTermLeaseExpense: 0,
+            lowValueLeaseExpense: 0,
+            remainingTermMonths: lease.termMonths,
+            uncommencedCommitment: commitment,
+            maturityAnalysis: emptyMaturity(),
+            deferredTaxAsset: 0,
+            deferredTaxLiability: 0,
+            netDeferredTax: 0,
+            temporaryTimingDifference: 0,
+        };
     }
 
-    // Get the row at the reporting period
-    const rowIndex = Math.min(reportingPeriod - 1, schedule.length - 1);
-    const row = schedule[rowIndex] || schedule[0];
-
-    // Compute ROU values — use actual schedule values if present, fall back to straight-line
-    const periodicDepreciation = lease.termMonths > 0 ? lease.initialROU / lease.termMonths : 0;
-    const elapsedPeriods = Math.min(reportingPeriod, lease.termMonths);
-
-    const hasActualRou = row.openingRou != null && row.closingRou != null;
-    const openingROU = hasActualRou ? (row.openingRou ?? 0) : Math.max(0, lease.initialROU - periodicDepreciation * (elapsedPeriods - 1));
-    const closingROU = hasActualRou ? (row.closingRou ?? 0) : Math.max(0, lease.initialROU - periodicDepreciation * elapsedPeriods);
-    const actualDepreciation = row.depreciation ?? periodicDepreciation;
-
-    // Cumulative calculations
-    let cumulativeInterest = 0;
-    let cumulativeDepreciation = 0;
-    for (let i = 0; i < elapsedPeriods && i < schedule.length; i++) {
-        cumulativeInterest += schedule[i].interest || 0;
-        cumulativeDepreciation += schedule[i].depreciation ?? periodicDepreciation;
-    }
-
-    // Maturity Analysis (Undiscounted future payments)
-    let lessThanOneYear = 0;
-    let oneToFiveYears = 0;
-    let moreThanFiveYears = 0;
-    let totalUndiscountedLeasePayments = 0;
-
-    let year1 = 0, year2 = 0, year3 = 0, year4 = 0, year5 = 0, year6Plus = 0;
-    for (let i = reportingPeriod; i < schedule.length; i++) {
-        const payment = schedule[i].payment || 0;
-        const remainingMonths = i - reportingPeriod + 1;
-        if (remainingMonths <= 12) {
-            lessThanOneYear += payment;
-            year1 += payment;
-        } else if (remainingMonths <= 24) {
-            oneToFiveYears += payment;
-            year2 += payment;
-        } else if (remainingMonths <= 36) {
-            oneToFiveYears += payment;
-            year3 += payment;
-        } else if (remainingMonths <= 48) {
-            oneToFiveYears += payment;
-            year4 += payment;
-        } else if (remainingMonths <= 60) {
-            oneToFiveYears += payment;
-            year5 += payment;
-        } else {
-            moreThanFiveYears += payment;
-            year6Plus += payment;
+    // ── CASE 2: Exempt Lease (Ind AS 116.5–6: Short-Term or Low-Value) ───────
+    if (isExempt) {
+        let expForPeriod = new Decimal(0);
+        for (const r of schedule) {
+            if (isRowInRange(r, repDate, periodStart)) {
+                expForPeriod = expForPeriod.plus(r.straightLineExpense ?? r.payment ?? 0);
+            }
         }
-        totalUndiscountedLeasePayments += payment;
+        const expNum = expForPeriod.toDecimalPlaces(2).toNumber();
+        return {
+            id: lease.id,
+            title: lease.title,
+            scope,
+            commencementDate: commIso,
+            paymentFrequency,
+            discountRate: lease.discountRate,
+            termMonths: lease.termMonths,
+            reportingPeriod: 0,
+            openingLiability: 0,
+            closingLiability: 0,
+            currentLeaseLiability: 0,
+            nonCurrentLeaseLiability: 0,
+            interestForPeriod: 0,
+            paymentForPeriod: 0,
+            principalPaidForPeriod: 0,
+            openingROU: 0,
+            closingROU: 0,
+            depreciationForPeriod: 0,
+            cumulativeInterest: 0,
+            cumulativeDepreciation: 0,
+            isExpired: false,
+            isNotYetCommenced: false,
+            isExempt: true,
+            exemptionType,
+            shortTermLeaseExpense: exemptionType === 'SHORT_TERM' ? expNum : 0,
+            lowValueLeaseExpense: exemptionType === 'LOW_VALUE' ? expNum : 0,
+            remainingTermMonths: 0,
+            uncommencedCommitment: 0,
+            maturityAnalysis: emptyMaturity(),
+            deferredTaxAsset: 0,
+            deferredTaxLiability: 0,
+            netDeferredTax: 0,
+            temporaryTimingDifference: 0,
+        };
     }
+
+    // ── CASE 3: Active / Modified / Terminated / Expired On-Balance-Sheet Lease
+    // Match exact reporting period using schedule dates when available (frequency-safe!),
+    // falling back to frequency-aware elapsed periods.
+    let matchedIndex = -1;
+    const hasDates = schedule.length > 0 && schedule.every(r => Boolean(r.date));
+
+    if (hasDates) {
+        for (let i = 0; i < schedule.length; i++) {
+            if (parseIsoDateUTC(schedule[i].date!) <= repDate) {
+                matchedIndex = i;
+            } else {
+                break;
+            }
+        }
+    } else {
+        const elapsed = computeElapsedPeriods(commDate, repDate, periodsPerYear);
+        matchedIndex = elapsed > 0 ? Math.min(elapsed - 1, schedule.length - 1) : -1;
+    }
+
+    // If commencementDate <= repDate < first schedule row date (e.g., arrears quarterly lease at Month 1)
+    const isBeforeFirstRow = matchedIndex === -1;
+    const lastRow = schedule[schedule.length - 1];
+    const isTerminatedOrZero =
+        lease.status === 'TERMINATED' &&
+        matchedIndex >= 0 &&
+        schedule[matchedIndex]?.isTerminationRow === true;
+    const isExpired =
+        schedule.length === 0 ||
+        isTerminatedOrZero ||
+        (hasDates && lastRow?.date != null && repDate > parseIsoDateUTC(lastRow.date) && (lastRow.closingBalance || 0) <= 0.01);
+
+    const reportingPeriod = isBeforeFirstRow ? 0 : matchedIndex + 1;
+    const currentRow = isBeforeFirstRow ? null : schedule[matchedIndex];
+
+    // Closing balances as of reportingDate
+    const closingLiab = isBeforeFirstRow
+        ? lease.initialLiability
+        : (currentRow?.closingBalance ?? 0);
+    const closingROU = isBeforeFirstRow
+        ? lease.initialROU
+        : (currentRow?.closingRou ?? 0);
+
+    // Opening balances & P&L for the reporting period (either [periodStart, repDate] or single matched period)
+    let openingLiab: number;
+    let openingROU: number;
+    let interestForPeriod = new Decimal(0);
+    let paymentForPeriod = new Decimal(0);
+    let principalForPeriod = new Decimal(0);
+    let depForPeriod = new Decimal(0);
+
+    if (periodStart) {
+        // Find opening balance just prior to periodStart
+        let preRangeIdx = -1;
+        for (let i = 0; i < schedule.length; i++) {
+            if (schedule[i].date && parseIsoDateUTC(schedule[i].date!) < periodStart) {
+                preRangeIdx = i;
+            }
+        }
+        openingLiab = preRangeIdx >= 0 ? (schedule[preRangeIdx].closingBalance ?? 0) : lease.initialLiability;
+        openingROU = preRangeIdx >= 0 ? (schedule[preRangeIdx].closingRou ?? 0) : lease.initialROU;
+
+        for (let i = 0; i < schedule.length; i++) {
+            const r = schedule[i];
+            if (r.date) {
+                const rd = parseIsoDateUTC(r.date);
+                if (rd >= periodStart && rd <= repDate) {
+                    interestForPeriod = interestForPeriod.plus(r.interest || 0);
+                    paymentForPeriod = paymentForPeriod.plus(r.payment || 0);
+                    const prin = r.principalReduction != null ? r.principalReduction : (r.payment || 0) - (r.interest || 0);
+                    principalForPeriod = principalForPeriod.plus(prin);
+                    depForPeriod = depForPeriod.plus(r.depreciation || 0);
+                }
+            }
+        }
+    } else if (currentRow) {
+        openingLiab = currentRow.openingBalance ?? 0;
+        openingROU = currentRow.openingRou ?? 0;
+        interestForPeriod = new Decimal(currentRow.interest || 0);
+        paymentForPeriod = new Decimal(currentRow.payment || 0);
+        principalForPeriod = new Decimal(
+            currentRow.principalReduction != null
+                ? currentRow.principalReduction
+                : (currentRow.payment || 0) - (currentRow.interest || 0)
+        );
+        depForPeriod = new Decimal(currentRow.depreciation || 0);
+    } else {
+        openingLiab = lease.initialLiability;
+        openingROU = lease.initialROU;
+    }
+
+    // Cumulative interest & depreciation up to reportingDate
+    let cumulativeInterest = new Decimal(0);
+    let cumulativeDepreciation = new Decimal(0);
+    for (let i = 0; i <= matchedIndex && i < schedule.length; i++) {
+        cumulativeInterest = cumulativeInterest.plus(schedule[i].interest || 0);
+        cumulativeDepreciation = cumulativeDepreciation.plus(schedule[i].depreciation || 0);
+    }
+
+    // Maturity Analysis (Undiscounted future cash flows AFTER reportingDate — frequency & date accurate!)
+    // + Current vs Non-Current Lease Liability Split (Ind AS 1.69 / Schedule III)
+    let lessThanOneYear = new Decimal(0);
+    let oneToFiveYears = new Decimal(0);
+    let moreThanFiveYears = new Decimal(0);
+    let year1 = new Decimal(0), year2 = new Decimal(0), year3 = new Decimal(0);
+    let year4 = new Decimal(0), year5 = new Decimal(0), year6Plus = new Decimal(0);
+    let totalUndiscounted = new Decimal(0);
+    let currentPrincipal = new Decimal(0);
+    let remainingPeriodsCount = 0;
+
+    for (let i = matchedIndex + 1; i < schedule.length; i++) {
+        const r = schedule[i];
+        if (r.isTerminationRow) break;
+        const pay = new Decimal(r.payment || 0);
+        remainingPeriodsCount += 1;
+
+        // Calculate exact months ahead from reportingDate (handles monthly, quarterly, semi-annual, annual!)
+        let monthsAhead: number;
+        if (r.date) {
+            const rd = parseIsoDateUTC(r.date);
+            monthsAhead =
+                (rd.getUTCFullYear() - repDate.getUTCFullYear()) * 12 +
+                (rd.getUTCMonth() - repDate.getUTCMonth()) +
+                (rd.getUTCDate() > repDate.getUTCDate() ? 0.5 : 0);
+        } else {
+            monthsAhead = remainingPeriodsCount * monthsPerPeriod;
+        }
+
+        if (monthsAhead <= 12) {
+            lessThanOneYear = lessThanOneYear.plus(pay);
+            year1 = year1.plus(pay);
+            const prin = r.principalReduction != null
+                ? new Decimal(r.principalReduction)
+                : pay.minus(r.interest || 0);
+            currentPrincipal = currentPrincipal.plus(prin);
+        } else if (monthsAhead <= 24) {
+            oneToFiveYears = oneToFiveYears.plus(pay);
+            year2 = year2.plus(pay);
+        } else if (monthsAhead <= 36) {
+            oneToFiveYears = oneToFiveYears.plus(pay);
+            year3 = year3.plus(pay);
+        } else if (monthsAhead <= 48) {
+            oneToFiveYears = oneToFiveYears.plus(pay);
+            year4 = year4.plus(pay);
+        } else if (monthsAhead <= 60) {
+            oneToFiveYears = oneToFiveYears.plus(pay);
+            year5 = year5.plus(pay);
+        } else {
+            moreThanFiveYears = moreThanFiveYears.plus(pay);
+            year6Plus = year6Plus.plus(pay);
+        }
+
+        totalUndiscounted = totalUndiscounted.plus(pay);
+    }
+
+    const currentLeaseLiability = round2(
+        Math.max(0, Math.min(closingLiab, currentPrincipal.toNumber()))
+    );
+    const nonCurrentLeaseLiability = round2(Math.max(0, closingLiab - currentLeaseLiability));
+    const totalUndiscountedNum = totalUndiscounted.toDecimalPlaces(2).toNumber();
+    const lessFutureFinanceCharges = round2(Math.max(0, totalUndiscountedNum - closingLiab));
 
     const maturityAnalysis: MaturityAnalysis = {
-        lessThanOneYear,
-        oneToFiveYears,
-        moreThanFiveYears,
-        year1,
-        year2,
-        year3,
-        year4,
-        year5,
-        year6Plus,
-        totalUndiscountedLeasePayments
+        lessThanOneYear: lessThanOneYear.toDecimalPlaces(2).toNumber(),
+        oneToFiveYears: oneToFiveYears.toDecimalPlaces(2).toNumber(),
+        moreThanFiveYears: moreThanFiveYears.toDecimalPlaces(2).toNumber(),
+        year1: year1.toDecimalPlaces(2).toNumber(),
+        year2: year2.toDecimalPlaces(2).toNumber(),
+        year3: year3.toDecimalPlaces(2).toNumber(),
+        year4: year4.toDecimalPlaces(2).toNumber(),
+        year5: year5.toDecimalPlaces(2).toNumber(),
+        year6Plus: year6Plus.toDecimalPlaces(2).toNumber(),
+        totalUndiscountedLeasePayments: totalUndiscountedNum,
+        lessFutureFinanceCharges,
+        presentValueOfLeaseLiability: round2(closingLiab),
     };
 
-    // Deferred Tax 
-    const temporaryTimingDifference = (row.closingBalance || 0) - closingROU; // Ind AS 12 / IAS 12 approach
-    let deferredTaxAsset = 0;
-    let deferredTaxLiability = 0;
-    const taxRate = (lease.taxRate || 25.0) / 100.0;
-    if (temporaryTimingDifference > 0) {
-        deferredTaxAsset = temporaryTimingDifference * taxRate;
-    } else {
-        deferredTaxLiability = Math.abs(temporaryTimingDifference) * taxRate;
-    }
+    // Ind AS 12 / IAS 12 (2023 Single Transaction Amendment): Gross DTA & Gross DTL
+    const taxRate = (lease.taxRate ?? 25.0) / 100.0;
+    const deferredTaxAsset = new Decimal(closingLiab).times(taxRate).toDecimalPlaces(2).toNumber();
+    const deferredTaxLiability = new Decimal(closingROU).times(taxRate).toDecimalPlaces(2).toNumber();
+    const netDeferredTax = round2(deferredTaxAsset - deferredTaxLiability);
+    const temporaryTimingDifference = round2(closingLiab - closingROU);
 
     return {
         id: lease.id,
         title: lease.title,
-        commencementDate: lease.commencementDate || commDate.toISOString().split('T')[0],
+        scope,
+        commencementDate: commIso,
+        paymentFrequency,
         discountRate: lease.discountRate,
         termMonths: lease.termMonths,
         reportingPeriod,
-        openingLiability: row.openingBalance || 0,
-        closingLiability: row.closingBalance || 0,
-        interestForPeriod: row.interest || 0,
-        paymentForPeriod: row.payment || 0,
-        openingROU: round(openingROU),
-        closingROU: round(closingROU),
-        depreciationForPeriod: round(actualDepreciation),
-        cumulativeInterest: round(cumulativeInterest),
-        cumulativeDepreciation: round(cumulativeDepreciation),
+        openingLiability: round2(openingLiab),
+        closingLiability: round2(closingLiab),
+        currentLeaseLiability,
+        nonCurrentLeaseLiability,
+        interestForPeriod: interestForPeriod.toDecimalPlaces(2).toNumber(),
+        paymentForPeriod: paymentForPeriod.toDecimalPlaces(2).toNumber(),
+        principalPaidForPeriod: principalForPeriod.toDecimalPlaces(2).toNumber(),
+        openingROU: round2(openingROU),
+        closingROU: round2(closingROU),
+        depreciationForPeriod: depForPeriod.toDecimalPlaces(2).toNumber(),
+        cumulativeInterest: cumulativeInterest.toDecimalPlaces(2).toNumber(),
+        cumulativeDepreciation: cumulativeDepreciation.toDecimalPlaces(2).toNumber(),
         isExpired,
+        isNotYetCommenced: false,
+        isExempt: false,
+        exemptionType: 'NONE',
+        shortTermLeaseExpense: 0,
+        lowValueLeaseExpense: 0,
+        remainingTermMonths: remainingPeriodsCount * monthsPerPeriod,
+        uncommencedCommitment: 0,
         maturityAnalysis,
-        temporaryTimingDifference: round(temporaryTimingDifference),
-        deferredTaxAsset: round(deferredTaxAsset),
-        deferredTaxLiability: round(deferredTaxLiability),
+        deferredTaxAsset,
+        deferredTaxLiability,
+        netDeferredTax,
+        temporaryTimingDifference,
     };
 }
 
-function round(val: number): number {
-    return Math.round(val * 100) / 100;
+function round2(val: number): number {
+    return new Decimal(val || 0).toDecimalPlaces(2).toNumber();
 }

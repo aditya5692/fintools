@@ -7,25 +7,30 @@ import 'firebase_options_stub.dart';
 
 bool _firebaseInitialized = false;
 
+/// True only when real Firebase credentials (not placeholder stubs) are configured and initialized.
+bool get isFirebaseConfigured => _firebaseInitialized;
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  try {
-    // Note: The user will need to configure real Firebase options
-    // via `flutterfire configure` eventually.
-    await Firebase.initializeApp(
-      options: DefaultFirebaseOptions.currentPlatform,
-    );
-    _firebaseInitialized = true;
-  } catch (e) {
-    debugPrint("Firebase initialization error: $e");
-    _firebaseInitialized = false;
-  }
 
-  if (!_firebaseInitialized) {
+  final options = DefaultFirebaseOptions.currentPlatform;
+  final hasRealConfig =
+      options.apiKey.isNotEmpty &&
+      !options.apiKey.startsWith('REPLACE_WITH_') &&
+      !options.projectId.startsWith('REPLACE_WITH_');
+
+  if (hasRealConfig) {
+    try {
+      await Firebase.initializeApp(options: options);
+      _firebaseInitialized = true;
+    } catch (e) {
+      debugPrint('Firebase initialization error: $e');
+      _firebaseInitialized = false;
+    }
+  } else {
     debugPrint(
-      'WARNING: Firebase is not explicitly configured or failed to initialize.',
+      'Firebase stub detected — running in fast local workspace mode without external Firebase waits.',
     );
-    // Allow the app to run anyway for UI testing
   }
 
   runApp(const ProviderScope(child: LeaseSaaSApp()));
@@ -39,10 +44,10 @@ class LeaseSaaSApp extends ConsumerWidget {
     final router = ref.watch(appRouterProvider);
 
     return MaterialApp.router(
-      title: 'LeaseSaaS Accounting',
+      title: 'Fintools — Ind AS 116 / IFRS 16',
       theme: AppTheme.lightTheme,
       darkTheme: AppTheme.darkTheme,
-      themeMode: ThemeMode.system, // Automatically adapts to system preference
+      themeMode: ThemeMode.light,
       routerConfig: router,
       debugShowCheckedModeBanner: false,
     );
