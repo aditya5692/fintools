@@ -3,7 +3,7 @@ FROM ubuntu:22.04 AS flutter-builder
 
 # Install dependencies for Flutter
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y curl git wget unzip zip libgconf-2-4 gdb libstdc++6 libglu1-mesa fonts-droid-fallback python3
+RUN apt-get update && apt-get install -y curl git wget unzip zip xz-utils ca-certificates libgconf-2-4 gdb libstdc++6 libglu1-mesa fonts-droid-fallback python3
 RUN apt-get clean
 
 # Clone the flutter repo
@@ -52,4 +52,4 @@ ENV NODE_ENV=production
 EXPOSE 3000
 
 # Start server
-CMD ["npm", "start"]
+CMD ["sh", "-c", "if [ -n \"$DATABASE_URL\" ]; then npx prisma db push --skip-generate || echo 'Warning: prisma db push failed, starting server anyway'; else echo 'Warning: DATABASE_URL not set, skipping prisma db push'; fi && npm start"]
