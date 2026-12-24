@@ -44,6 +44,11 @@ export interface ScheduleOptions {
      * lease expense with zero Liability and zero ROU Asset.
      */
     isExempt?: boolean;
+    /**
+     * Optional exact period start dates ('YYYY-MM-DD') computed from inclusive start/end dates
+     * (handles mid-month move-ins and broken stub periods accurately).
+     */
+    periodStartDates?: string[];
 }
 
 /**
@@ -128,11 +133,22 @@ export function generateAmortizationSchedule(
         // Date convention:
         //   BEGINNING -> payment due at start of period (Period 1 = commencementDate)
         //   END/MID/CUSTOM -> period end date
-        const periodDate =
-            paymentTiming === 'BEGINNING'
-                ? addMonthsSafe(baseDate, monthsPerPeriod * index)
-                : addMonthsSafe(baseDate, monthsPerPeriod * period);
-        const formattedDate = formatIsoDateUTC(periodDate);
+        let formattedDate: string;
+        if (options.periodStartDates && options.periodStartDates[index]) {
+            if (paymentTiming === 'BEGINNING') {
+                formattedDate = options.periodStartDates[index];
+            } else if (index + 1 < options.periodStartDates.length) {
+                formattedDate = options.periodStartDates[index + 1];
+            } else {
+                formattedDate = formatIsoDateUTC(addMonthsSafe(parseIsoDateUTC(options.periodStartDates[index]), monthsPerPeriod));
+            }
+        } else {
+            const periodDate =
+                paymentTiming === 'BEGINNING'
+                    ? addMonthsSafe(baseDate, monthsPerPeriod * index)
+                    : addMonthsSafe(baseDate, monthsPerPeriod * period);
+            formattedDate = formatIsoDateUTC(periodDate);
+        }
 
         let interestExpense: Decimal;
         let liabilityPayment = paymentDec;

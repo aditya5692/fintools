@@ -29,7 +29,7 @@ final liveUpcomingAlertsProvider = Provider<List<SystemNotification>>((ref) {
   final now = DateTime.now();
   final today = DateTime(now.year, now.month, now.day);
   final horizon = today.add(Duration(days: prefs.upcomingHorizonDays));
-  final fmt = DateFormat('dd MMM yyyy');
+  final fmt = DateFormat('dd-MM-yyyy');
 
   final alerts = <SystemNotification>[];
 
@@ -96,7 +96,32 @@ final liveUpcomingAlertsProvider = Provider<List<SystemNotification>>((ref) {
     }
 
     final freq = c.escalationFrequencyMonths;
-    if (c.escalationRate > 0 && freq > 0) {
+    if (c.rentSlabs.length > 1) {
+      for (int i = 1; i < c.rentSlabs.length; i++) {
+        final slab = c.rentSlabs[i];
+        final prevAmt = c.rentSlabs[i - 1].amount;
+        final d = DateTime.tryParse(slab.fromDate);
+        if (d == null || d.isAfter(horizon)) continue;
+        if (!d.isBefore(today) && slab.amount != prevAmt) {
+          final daysLeft = d.difference(today).inDays;
+          final actionWord = slab.amount == 0 ? 'Rent-free period' : 'Rent slab change';
+          addAlert(
+            id: 'alert_slab_${c.id}_${d.toIso8601String().split('T').first}',
+            title:
+                '$actionWord ${daysLeft == 0 ? 'today' : 'in $daysLeft days'}',
+            message:
+                '${c.title} changes to ₹${NumberFormat('#,##,##0', 'en_IN').format(slab.amount)} on ${fmt.format(d)}. Update AP vendor billing.',
+            severity: daysLeft <= 15
+                ? NotificationSeverity.urgent
+                : NotificationSeverity.warning,
+            actionRoute: '/contracts',
+            actionLabel: 'View lease',
+            dueBadge: daysLeft == 0 ? 'Today' : 'In ${daysLeft}d',
+          );
+          break;
+        }
+      }
+    } else if (c.escalationRate > 0 && freq > 0) {
       for (var k = 1; k * freq < c.termMonths; k++) {
         final d = _addMonths(start, k * freq);
         if (d.isAfter(horizon)) break;

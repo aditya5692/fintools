@@ -1,6 +1,6 @@
 import ExcelJS from 'exceljs';
 import Decimal from 'decimal.js';
-import { computePeriodicRate, FREQ_MAP, computeElapsedPeriods } from '../helpers';
+import { computePeriodicRate, FREQ_MAP, computeElapsedPeriods, formatDdMmYyyy } from '../helpers';
 
 interface ScheduleRow {
     period: number;
@@ -288,7 +288,7 @@ export async function generateLeaseExcel(opts: ExcelExportOptions): Promise<Uint
             const carryRou = isModRow ? prevClosingRou : revisedOpeningRou;
             const addedRow = scheduleSheet.addRow({
                 period: safeNum(row.period),
-                date: row.date || '',
+                date: row.date ? formatDdMmYyyy(row.date) : '',
                 opening: carryLiab,
                 liabRemeas: liabAdj,
                 revisedLiab: null,
@@ -348,7 +348,7 @@ export async function generateLeaseExcel(opts: ExcelExportOptions): Promise<Uint
         } else {
             const addedRow = scheduleSheet.addRow({
                 period: safeNum(row.period),
-                date: row.date || '',
+                date: row.date ? formatDdMmYyyy(row.date) : '',
                 opening: revisedOpeningLiab,
                 payment: safeNum(row.payment),
                 interest: safeNum(row.interest),
@@ -422,7 +422,7 @@ export async function generateLeaseExcel(opts: ExcelExportOptions): Promise<Uint
             const gl = safeNum(m.gainLoss);
             const row = modSheet.addRow({
                 num: idx + 1,
-                date: (m.effectiveDate || '').toString().split('T')[0],
+                date: m.effectiveDate ? formatDdMmYyyy(m.effectiveDate) : '',
                 period: safeNum(m.effectivePeriod),
                 reason: sanitizeExcelText(m.reason || 'Lease Amendment'),
                 prevLiab: prevL,
@@ -584,7 +584,7 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
 
             scheduleSheet.addRow({
                 period: row.period,
-                date: row.date || '',
+                date: row.date ? formatDdMmYyyy(row.date) : '',
                 opening: row.openingBalance,
                 payment: row.payment, // Always use actual per-row payment (handles escalations & modifications)
                 interest: row.interest,
@@ -672,11 +672,11 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         const lr = leadSheet.addRow({
             id: sanitizeExcelText(lease.id || `LSE-${(lIndex + 1).toString().padStart(3, '0')}`),
             title: safeTitle,
-            commencement: commDate ? commDate.toISOString().split('T')[0] : 'N/A',
+            commencement: commDate ? formatDdMmYyyy(commDate) : 'N/A',
             frequency: paymentFrequency,
             rate: `${lease.discountRate}%`,
             term: lease.termMonths,
-            reportingDate: reportingDateIso,
+            reportingDate: formatDdMmYyyy(reportingDateIso),
             rou: closingRou,
             liab: closingLiab,
             link: 'Go to Working',

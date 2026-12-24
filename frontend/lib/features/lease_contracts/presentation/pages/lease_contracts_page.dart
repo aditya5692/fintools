@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:file_picker/file_picker.dart';
+import '../../../../core/utils/formatters.dart';
 import '../../../../core/widgets/responsive_widgets.dart';
 import '../../data/lease_contract_model.dart';
 import '../../providers/lease_contracts_provider.dart';
@@ -12,6 +13,30 @@ import '../../../audit/data/audit_service.dart';
 import '../../../auth/providers/auth_provider.dart';
 import '../../../onboarding/onboarding_provider.dart';
 import '../../../onboarding/sample_portfolio.dart';
+
+class _RentSlabRowState {
+  final TextEditingController fromCtrl;
+  final TextEditingController toCtrl;
+  final TextEditingController amountCtrl;
+  final TextEditingController labelCtrl;
+
+  _RentSlabRowState({
+    String from = '',
+    String to = '',
+    String amount = '',
+    String label = '',
+  }) : fromCtrl = TextEditingController(text: from),
+       toCtrl = TextEditingController(text: to),
+       amountCtrl = TextEditingController(text: amount),
+       labelCtrl = TextEditingController(text: label);
+
+  void dispose() {
+    fromCtrl.dispose();
+    toCtrl.dispose();
+    amountCtrl.dispose();
+    labelCtrl.dispose();
+  }
+}
 
 class LeaseContractsPage extends ConsumerStatefulWidget {
   const LeaseContractsPage({super.key});
@@ -35,6 +60,8 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
   final _rateCtrl = TextEditingController();
   final _commencementCtrl = TextEditingController();
   final _endDateCtrl = TextEditingController();
+  final _possessionDateCtrl = TextEditingController();
+  final _advanceAdjustedPeriodsCtrl = TextEditingController();
   final _depositCtrl = TextEditingController();
   final _directCostsCtrl = TextEditingController();
   final _incentivesCtrl = TextEditingController();
@@ -62,6 +89,10 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
   bool _ownershipTransfers = false;
   bool _applyShortTermExemption = false;
   bool _applyLowValueExemption = false;
+  bool _hasEarlierPossession = false;
+  bool _isSyncingTenure = false;
+  String _rentScheduleMode = 'FIXED'; // FIXED, PERCENT_ESCALATION, CUSTOM_SLABS
+  final List<_RentSlabRowState> _slabRows = [];
 
   // Asset Specific Detail Controllers
   final _propAreaCtrl = TextEditingController();
@@ -90,36 +121,365 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
   @override
   void dispose() {
     _termCtrl.removeListener(_updateEndDate);
+    for (final s in _slabRows) {
+      s.dispose();
+    }
     super.dispose();
   }
 
   void _updateEndDate() {
-    if (_commencementCtrl.text.isNotEmpty && _termCtrl.text.isNotEmpty) {
-      final startDate = DateTime.tryParse(_commencementCtrl.text);
-      final term = int.tryParse(_termCtrl.text);
-      if (startDate != null && term != null && term > 0) {
-        // Calculate end date: Add 'term' months and subtract 1 day precisely.
-        final endDate = DateTime(
-          startDate.year,
-          startDate.month + term,
-          startDate.day - 1,
-        );
-        _endDateCtrl.text = endDate.toIso8601String().split('T')[0];
-        return;
+    if (_isSyncingTenure) return;
+    final startDate = parseFlexibleDate(_commencementCtrl.text);
+    final term = int.tryParse(_termCtrl.text.trim());
+    if (startDate != null && term != null && term > 0) {
+      _isSyncingTenure = true;
+      final endDate = computeInclusiveEndDate(startDate, term);
+      _endDateCtrl.text = formatDateDdMmYyyy(endDate);
+      _syncSlabBoundaries(startDate, endDate);
+      _isSyncingTenure = false;
+      if (mounted) setState(() {});
+    } else if (_termCtrl.text.trim().isEmpty && _commencementCtrl.text.trim().isNotEmpty) {
+      _isSyncingTenure = true;
+      _endDateCtrl.text = '';
+      _isSyncingTenure = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  void _onStartDateChanged(DateTime? picked) {
+    if (_isSyncingTenure) return;
+    _isSyncingTenure = true;
+    if (picked != null) {
+      _commencementCtrl.text = formatDateDdMmYyyy(picked);
+    }
+    final start = picked ?? parseFlexibleDate(_commencementCtrl.text);
+    final end = parseFlexibleDate(_endDateCtrl.text);
+    final term = int.tryParse(_termCtrl.text.trim());
+    if (start != null && end != null && !end.isBefore(start)) {
+      final summary = computeTenureSummary(start, end);
+      if (summary.months > 0) {
+        _termCtrl.text = summary.months.toString();
+      }
+      _syncSlabBoundaries(start, end);
+    } else if (start != null && term != null && term > 0) {
+      final newEnd = computeInclusiveEndDate(start, term);
+      _endDateCtrl.text = formatDateDdMmYyyy(newEnd);
+      _syncSlabBoundaries(start, newEnd);
+    }
+    _isSyncingTenure = false;
+    setState(() {});
+  }
+
+  void _onEndDateChanged(DateTime? picked) {
+    if (_isSyncingTenure) return;
+    _isSyncingTenure = true;
+    if (picked != null) {
+      _endDateCtrl.text = formatDateDdMmYyyy(picked);
+    }
+    final start = parseFlexibleDate(_commencementCtrl.text);
+    final end = picked ?? parseFlexibleDate(_endDateCtrl.text);
+    if (start != null && end != null && !end.isBefore(start)) {
+      final summary = computeTenureSummary(start, end);
+      if (summary.months > 0) {
+        _termCtrl.text = summary.months.toString();
+      }
+      _syncSlabBoundaries(start, end);
+    }
+    _isSyncingTenure = false;
+    setState(() {});
+  }
+
+  void _syncSlabBoundaries(DateTime start, DateTime end) {
+    if (_slabRows.isEmpty) return;
+    _slabRows.first.fromCtrl.text = formatDateDdMmYyyy(start);
+    _slabRows.last.toCtrl.text = formatDateDdMmYyyy(end);
+  }
+
+  void _ensureInitialSlabs() {
+    if (_slabRows.isNotEmpty) return;
+    final start = parseFlexibleDate(_commencementCtrl.text) ?? DateTime.now();
+    final term = int.tryParse(_termCtrl.text.trim()) ?? 36;
+    final end = parseFlexibleDate(_endDateCtrl.text) ??
+        computeInclusiveEndDate(start, term);
+    final baseRent = tryParseInr(_rentCtrl.text);
+    final rentStr = baseRent != null && baseRent > 0 ? formatInr(baseRent) : '';
+    _slabRows.add(
+      _RentSlabRowState(
+        from: formatDateDdMmYyyy(start),
+        to: formatDateDdMmYyyy(end),
+        amount: rentStr,
+        label: 'Base Rent',
+      ),
+    );
+  }
+
+  void _onSlabFromChanged(int index, DateTime? picked) {
+    if (picked != null) {
+      _slabRows[index].fromCtrl.text = formatDateDdMmYyyy(picked);
+    }
+    final d = picked ?? parseFlexibleDate(_slabRows[index].fromCtrl.text);
+    if (d != null && index > 0) {
+      final prevEnd = DateTime(d.year, d.month, d.day - 1);
+      _slabRows[index - 1].toCtrl.text = formatDateDdMmYyyy(prevEnd);
+    }
+    setState(() {});
+  }
+
+  void _onSlabToChanged(int index, DateTime? picked) {
+    if (picked != null) {
+      _slabRows[index].toCtrl.text = formatDateDdMmYyyy(picked);
+    }
+    final d = picked ?? parseFlexibleDate(_slabRows[index].toCtrl.text);
+    if (d != null && index + 1 < _slabRows.length) {
+      final nextStart = DateTime(d.year, d.month, d.day + 1);
+      _slabRows[index + 1].fromCtrl.text = formatDateDdMmYyyy(nextStart);
+    }
+    setState(() {});
+  }
+
+  void _addSlabRow({bool isRentFree = false}) {
+    final end = parseFlexibleDate(_endDateCtrl.text);
+    final start = parseFlexibleDate(_commencementCtrl.text) ?? DateTime.now();
+    DateTime newFrom = start;
+    String newTo = end != null ? formatDateDdMmYyyy(end) : '';
+    String defaultAmt = isRentFree ? '0' : '';
+
+    if (_slabRows.isNotEmpty) {
+      final prevRow = _slabRows.last;
+      final prevFrom = parseFlexibleDate(prevRow.fromCtrl.text) ?? start;
+      final candidateFrom = addMonthsClamped(prevFrom, 12);
+      if (end != null && candidateFrom.isBefore(end)) {
+        newFrom = candidateFrom;
+      } else {
+        newFrom = DateTime(prevFrom.year, prevFrom.month + 1, prevFrom.day);
+      }
+      final prevEnd = DateTime(newFrom.year, newFrom.month, newFrom.day - 1);
+      if (!prevEnd.isBefore(prevFrom)) {
+        prevRow.toCtrl.text = formatDateDdMmYyyy(prevEnd);
+      }
+      if (!isRentFree) {
+        final prevAmt = parseInrOrZero(prevRow.amountCtrl.text);
+        if (prevAmt > 0) {
+          defaultAmt = formatInr(prevAmt);
+        }
       }
     }
-    _endDateCtrl.text = '';
+
+    setState(() {
+      _slabRows.add(
+        _RentSlabRowState(
+          from: formatDateDdMmYyyy(newFrom),
+          to: newTo,
+          amount: defaultAmt,
+          label: isRentFree
+              ? 'Rent-Free Holiday'
+              : 'Escalation ${_slabRows.length}',
+        ),
+      );
+    });
+  }
+
+  void _applyQuickEscalation(int index, double pct) {
+    double prevAmt = 0;
+    for (int i = index - 1; i >= 0; i--) {
+      final amt = parseInrOrZero(_slabRows[i].amountCtrl.text);
+      if (amt > 0) {
+        prevAmt = amt;
+        break;
+      }
+    }
+    if (prevAmt <= 0) return;
+    final stepped = (prevAmt * (1 + pct / 100)).round();
+    setState(() {
+      _slabRows[index].amountCtrl.text = formatInr(stepped);
+      if (_slabRows[index].labelCtrl.text.trim().isEmpty ||
+          _slabRows[index].labelCtrl.text.contains('Holiday')) {
+        _slabRows[index].labelCtrl.text = '+${pct.toStringAsFixed(0)}% Escalation';
+      }
+    });
+  }
+
+  void _removeSlabRow(int index) {
+    if (_slabRows.length <= 1) return;
+    setState(() {
+      final removed = _slabRows.removeAt(index);
+      removed.dispose();
+      // Keep adjacent dates contiguous
+      if (index > 0 && index < _slabRows.length) {
+        final nextStart = parseFlexibleDate(_slabRows[index].fromCtrl.text);
+        if (nextStart != null) {
+          _slabRows[index - 1].toCtrl.text = formatDateDdMmYyyy(
+            DateTime(nextStart.year, nextStart.month, nextStart.day - 1),
+          );
+        }
+      } else if (index == _slabRows.length && _endDateCtrl.text.isNotEmpty) {
+        _slabRows.last.toCtrl.text = _endDateCtrl.text;
+      } else if (index == 0 && _commencementCtrl.text.isNotEmpty) {
+        _slabRows.first.fromCtrl.text = _commencementCtrl.text;
+      }
+    });
+  }
+
+  void _generateSlabsFromFormula() {
+    final start = parseFlexibleDate(_commencementCtrl.text);
+    final term = int.tryParse(_termCtrl.text.trim()) ?? 36;
+    final end = parseFlexibleDate(_endDateCtrl.text) ??
+        (start != null ? computeInclusiveEndDate(start, term) : null);
+    final baseRent = parseInrOrZero(_rentCtrl.text);
+    final escPct = double.tryParse(_escalationRateCtrl.text.trim()) ?? 0;
+    final freqMonths = int.tryParse(_escalationFreqCtrl.text.trim()) ?? 12;
+
+    if (start == null || end == null || baseRent <= 0 || freqMonths <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Enter Start Date, End Date/Term, Base Rent, and Escalation Frequency first.',
+          ),
+          backgroundColor: Colors.orange,
+        ),
+      );
+      return;
+    }
+
+    for (final s in _slabRows) {
+      s.dispose();
+    }
+    _slabRows.clear();
+
+    DateTime cursor = start;
+    double currentRent = baseRent;
+    int step = 0;
+    while (!cursor.isAfter(end)) {
+      final nextBoundary = addMonthsClamped(cursor, freqMonths);
+      final slabEndCandidate = DateTime(
+        nextBoundary.year,
+        nextBoundary.month,
+        nextBoundary.day - 1,
+      );
+      final slabEnd = slabEndCandidate.isAfter(end) ? end : slabEndCandidate;
+      _slabRows.add(
+        _RentSlabRowState(
+          from: formatDateDdMmYyyy(cursor),
+          to: formatDateDdMmYyyy(slabEnd),
+          amount: formatInr(currentRent.round()),
+          label: step == 0
+              ? 'Base Rent'
+              : 'Escalation $step (+${escPct.toStringAsFixed(escPct % 1 == 0 ? 0 : 1)}%)',
+        ),
+      );
+      cursor = DateTime(slabEnd.year, slabEnd.month, slabEnd.day + 1);
+      currentRent = currentRent * (1 + escPct / 100);
+      step += 1;
+      if (step > 40) break;
+    }
+
+    setState(() {
+      _rentScheduleMode = 'CUSTOM_SLABS';
+    });
+  }
+
+  void _loadMultiSlabExample() {
+    _isSyncingTenure = true;
+    for (final s in _slabRows) {
+      s.dispose();
+    }
+    _slabRows.clear();
+    setState(() {
+      _titleCtrl.text = 'Office Lease — Multi-Slab Example (2019–2027)';
+      _refCtrl.text = 'DEED-2019-01';
+      _vendorCtrl.text = 'Sample Commercial Landlord Pvt Ltd';
+      _selectedScope = 'PROPERTY';
+      _selectedFrequency = 'MONTHLY';
+      _selectedPaymentTiming = 'BEGINNING';
+      _selectedIbrType = 'ANNUALISED';
+      _commencementCtrl.text = '01-04-2019';
+      _endDateCtrl.text = '31-12-2027';
+      _termCtrl.text = '105';
+      _rentCtrl.text = '1,39,475';
+      _rateCtrl.text = '8';
+      _rentScheduleMode = 'CUSTOM_SLABS';
+      _slabRows.addAll([
+        _RentSlabRowState(
+          from: '01-04-2019',
+          to: '31-10-2021',
+          amount: '1,39,475',
+          label: 'Base Rent',
+        ),
+        _RentSlabRowState(
+          from: '01-11-2021',
+          to: '31-10-2023',
+          amount: '1,60,396',
+          label: '1st Escalation (+15%)',
+        ),
+        _RentSlabRowState(
+          from: '01-11-2023',
+          to: '31-10-2025',
+          amount: '1,84,456',
+          label: '2nd Escalation (+15%)',
+        ),
+        _RentSlabRowState(
+          from: '01-11-2025',
+          to: '31-12-2027',
+          amount: '2,12,124',
+          label: 'Final Slab (last pay 01-12-2027)',
+        ),
+      ]);
+    });
+    _isSyncingTenure = false;
+  }
+
+  List<RentSlabModel> _collectRentSlabs() {
+    if (_rentScheduleMode != 'CUSTOM_SLABS') return const [];
+    final slabs = <RentSlabModel>[];
+    for (final r in _slabRows) {
+      final fromIso = normalizeToIsoDateOrEmpty(r.fromCtrl.text);
+      if (fromIso.isEmpty) continue;
+      final toIso = normalizeToIsoDateOrEmpty(r.toCtrl.text);
+      slabs.add(
+        RentSlabModel(
+          fromDate: fromIso,
+          toDate: toIso.isNotEmpty ? toIso : null,
+          amount: parseInrOrZero(r.amountCtrl.text),
+          label: r.labelCtrl.text.trim(),
+        ),
+      );
+    }
+    slabs.sort((a, b) => a.fromDate.compareTo(b.fromDate));
+    return slabs;
+  }
+
+  String _computeLastAdvancePaymentDateLabel() {
+    if (_selectedPaymentTiming != 'BEGINNING') return '';
+    final start = parseFlexibleDate(_commencementCtrl.text);
+    final end = parseFlexibleDate(_endDateCtrl.text);
+    if (start == null || end == null || end.isBefore(start)) return '';
+    final summary = computeTenureSummary(start, end);
+    if (summary.months < 1) return '';
+    final mpp = _selectedFrequency == 'ANNUAL'
+        ? 12
+        : _selectedFrequency == 'SEMI_ANNUAL'
+            ? 6
+            : _selectedFrequency == 'QUARTERLY'
+                ? 3
+                : 1;
+    final totalPeriods = (summary.months / mpp).round().clamp(1, 1200);
+    final lastPayDate = addMonthsClamped(start, mpp * (totalPeriods - 1));
+    return formatDateDdMmYyyy(lastPayDate);
   }
 
   void _saveAsDraft() {
+    final slabs = _collectRentSlabs();
+    final baseRent = slabs.isNotEmpty
+        ? slabs.first.amount
+        : parseInrOrZero(_rentCtrl.text);
     final draft = LeaseContractModel(
       id: _editingContractId,
       title: _titleCtrl.text.isEmpty ? 'Untitled Draft' : _titleCtrl.text,
       contractReference: _refCtrl.text,
       vendor: _vendorCtrl.text,
-      termMonths: int.tryParse(_termCtrl.text) ?? 0,
-      monthlyPayment: double.tryParse(_rentCtrl.text) ?? 0,
-      discountRate: double.tryParse(_rateCtrl.text) ?? 0,
+      termMonths: int.tryParse(_termCtrl.text.trim()) ?? 0,
+      monthlyPayment: baseRent,
+      discountRate: double.tryParse(_rateCtrl.text.trim()) ?? 0,
       initialLiability: 0,
       initialROU: 0,
       scope: _selectedScope,
@@ -127,17 +487,20 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
       paymentTiming: _selectedPaymentTiming,
       paymentDayOfMonth: _customPaymentDay,
       ibrType: _selectedIbrType,
-      commencementDate: _commencementCtrl.text.isNotEmpty
-          ? DateTime.tryParse(_commencementCtrl.text)
+      commencementDate: parseFlexibleDate(_commencementCtrl.text),
+      endDate: parseFlexibleDate(_endDateCtrl.text),
+      possessionDate: _hasEarlierPossession
+          ? parseFlexibleDate(_possessionDateCtrl.text)
           : null,
-      endDate: _endDateCtrl.text.isNotEmpty
-          ? DateTime.tryParse(_endDateCtrl.text)
-          : null,
-      securityDeposit: double.tryParse(_depositCtrl.text) ?? 0,
-      initialDirectCosts: double.tryParse(_directCostsCtrl.text) ?? 0,
-      leaseIncentives: double.tryParse(_incentivesCtrl.text) ?? 0,
-      restorationCosts: double.tryParse(_restorationCtrl.text) ?? 0,
-      extensionMonths: int.tryParse(_extensionCtrl.text) ?? 0,
+      rentScheduleMode: _rentScheduleMode,
+      rentSlabs: slabs,
+      advanceAdjustedPeriods:
+          int.tryParse(_advanceAdjustedPeriodsCtrl.text.trim()) ?? 0,
+      securityDeposit: parseInrOrZero(_depositCtrl.text),
+      initialDirectCosts: parseInrOrZero(_directCostsCtrl.text),
+      leaseIncentives: parseInrOrZero(_incentivesCtrl.text),
+      restorationCosts: parseInrOrZero(_restorationCtrl.text),
+      extensionMonths: int.tryParse(_extensionCtrl.text.trim()) ?? 0,
       status: 'DRAFT',
       schedule: [],
       assetDetails: _buildAssetDetails(), // New feature
@@ -191,15 +554,32 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
       return;
     }
 
-    if (_titleCtrl.text.isEmpty ||
-        _termCtrl.text.isEmpty ||
-        _rentCtrl.text.isEmpty ||
-        _rateCtrl.text.isEmpty ||
-        _commencementCtrl.text.isEmpty) {
+    final slabs = _collectRentSlabs();
+    final parsedStart = parseFlexibleDate(_commencementCtrl.text);
+    final parsedEnd = parseFlexibleDate(_endDateCtrl.text);
+    final parsedPossession = _hasEarlierPossession
+        ? parseFlexibleDate(_possessionDateCtrl.text)
+        : null;
+    final parsedTerm = int.tryParse(_termCtrl.text.trim()) ??
+        (parsedStart != null && parsedEnd != null
+            ? computeTenureSummary(parsedStart, parsedEnd).months
+            : 0);
+    final baseRent = _rentScheduleMode == 'CUSTOM_SLABS'
+        ? (slabs.isNotEmpty ? slabs.first.amount : 0.0)
+        : (tryParseInr(_rentCtrl.text) ?? 0.0);
+    final parsedRate = double.tryParse(_rateCtrl.text.trim());
+
+    if (_titleCtrl.text.trim().isEmpty ||
+        parsedStart == null ||
+        parsedTerm <= 0 ||
+        parsedRate == null ||
+        (_rentScheduleMode == 'CUSTOM_SLABS' && slabs.isEmpty) ||
+        (_rentScheduleMode != 'CUSTOM_SLABS' &&
+            tryParseInr(_rentCtrl.text) == null)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text(
-            'Please fill all essential fields (including Commencement Date)',
+            'Please fill Title, Lease Start Date (DD-MM-YYYY), End Date or Tenure, Rent Amount, and Annual Discount Rate.',
           ),
           backgroundColor: Colors.redAccent,
         ),
@@ -210,44 +590,52 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
     setState(() => _isLoading = true);
 
     try {
+      final advAdjPeriods =
+          int.tryParse(_advanceAdjustedPeriodsCtrl.text.trim()) ?? 0;
       final data = LeaseFormData(
-        title: _titleCtrl.text,
-        contractReference: _refCtrl.text,
-        vendor: _vendorCtrl.text,
+        title: _titleCtrl.text.trim(),
+        contractReference: _refCtrl.text.trim(),
+        vendor: _vendorCtrl.text.trim(),
         scope: _selectedScope,
-        leaseTermMonths: int.parse(_termCtrl.text),
-        monthlyPayment: double.parse(_rentCtrl.text),
-        initialDiscountRate: double.parse(_rateCtrl.text),
-        commencementDate: _commencementCtrl.text.isNotEmpty
-            ? DateTime.tryParse(_commencementCtrl.text)
-            : DateTime.now(),
-        initialDirectCosts: double.tryParse(_directCostsCtrl.text) ?? 0,
-        prepaidLeasePayments: double.tryParse(_prepaidRentCtrl.text) ?? 0,
-        leaseIncentives: double.tryParse(_incentivesCtrl.text) ?? 0,
-        restorationCosts: double.tryParse(_restorationCtrl.text) ?? 0,
+        leaseTermMonths: parsedTerm,
+        monthlyPayment: baseRent,
+        initialDiscountRate: parsedRate,
+        commencementDate: parsedStart,
+        endDate: parsedEnd,
+        possessionDate: parsedPossession,
+        rentSlabs: slabs.isNotEmpty ? slabs.map((s) => s.toJson()).toList() : null,
+        advanceAdjustedPeriods: advAdjPeriods,
+        initialDirectCosts: parseInrOrZero(_directCostsCtrl.text),
+        prepaidLeasePayments: parseInrOrZero(_prepaidRentCtrl.text),
+        leaseIncentives: parseInrOrZero(_incentivesCtrl.text),
+        restorationCosts: parseInrOrZero(_restorationCtrl.text),
         restorationDiscountRate: double.tryParse(_restorationRateCtrl.text),
-        securityDeposit: double.tryParse(_depositCtrl.text) ?? 0,
+        securityDeposit: parseInrOrZero(_depositCtrl.text),
         securityDepositRate: double.tryParse(_depositRateCtrl.text),
         paymentFrequency: _selectedFrequency,
         paymentTiming: _selectedPaymentTiming,
         paymentDayOfMonth: _customPaymentDay,
         ibrType: _selectedIbrType,
-        rentFreePeriods: int.tryParse(_rentFreeCtrl.text) ?? 0,
-        escalationRate: double.tryParse(_escalationRateCtrl.text) ?? 0,
+        rentFreePeriods: _rentScheduleMode == 'CUSTOM_SLABS'
+            ? 0
+            : (int.tryParse(_rentFreeCtrl.text.trim()) ?? 0),
+        escalationRate: _rentScheduleMode == 'PERCENT_ESCALATION'
+            ? (double.tryParse(_escalationRateCtrl.text.trim()) ?? 0)
+            : 0,
         escalationFrequencyMonths:
-            int.tryParse(_escalationFreqCtrl.text) ?? 12,
-        nonLeaseComponent: double.tryParse(_nonLeaseCamCtrl.text) ?? 0,
+            int.tryParse(_escalationFreqCtrl.text.trim()) ?? 12,
+        nonLeaseComponent: parseInrOrZero(_nonLeaseCamCtrl.text),
         combineNonLeaseComponents: _combineNonLease,
         nonRecoverableGstRate: double.tryParse(_blockedGstCtrl.text) ?? 0,
         recoverableGstRate: double.tryParse(_recoverableGstCtrl.text) ?? 0,
         tdsRate194I: double.tryParse(_tds194ICtrl.text) ?? 0,
-        extensionMonths: int.tryParse(_extensionCtrl.text) ?? 0,
+        extensionMonths: int.tryParse(_extensionCtrl.text.trim()) ?? 0,
         extensionReasonablyCertain: _extensionCertain,
-        purchaseOptionPrice: double.tryParse(_purchaseOptionCtrl.text) ?? 0,
+        purchaseOptionPrice: parseInrOrZero(_purchaseOptionCtrl.text),
         purchaseOptionReasonablyCertain: _purchaseOptionCertain,
         ownershipTransfers: _ownershipTransfers,
         underlyingAssetUsefulLifeMonths: int.tryParse(_usefulLifeCtrl.text),
-        residualValueGuarantee: double.tryParse(_rvgCtrl.text) ?? 0,
+        residualValueGuarantee: parseInrOrZero(_rvgCtrl.text),
         applyShortTermExemption: _applyShortTermExemption,
         applyLowValueExemption: _applyLowValueExemption,
         includeJournals: true,
@@ -285,7 +673,15 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
         journals: result['journals'] is Map
             ? Map<String, dynamic>.from(result['journals'] as Map)
             : null,
-        commencementDate: data.commencementDate,
+        commencementDate: parsedPossession ?? data.commencementDate,
+        endDate: parsedEnd ??
+            (summary['endDate'] != null
+                ? parseFlexibleDate(summary['endDate'].toString())
+                : null),
+        possessionDate: parsedPossession,
+        rentScheduleMode: _rentScheduleMode,
+        rentSlabs: slabs,
+        advanceAdjustedPeriods: advAdjPeriods,
         scope: _selectedScope,
         paymentFrequency: _selectedFrequency,
         paymentTiming: _selectedPaymentTiming,
@@ -633,7 +1029,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
-                              Text(termDate.toIso8601String().split('T')[0]),
+                              Text(formatDateDdMmYyyy(termDate)),
                               const Icon(Icons.calendar_today, size: 16, color: Color(0xFF64748B)),
                             ],
                           ),
@@ -831,6 +1227,11 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
   }
 
   void _resetForm() {
+    _isSyncingTenure = true;
+    for (final s in _slabRows) {
+      s.dispose();
+    }
+    _slabRows.clear();
     setState(() {
       _showCreateForm = false;
       _editingContractId = null;
@@ -842,6 +1243,8 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
       _rateCtrl.clear();
       _commencementCtrl.clear();
       _endDateCtrl.clear();
+      _possessionDateCtrl.clear();
+      _advanceAdjustedPeriodsCtrl.clear();
       _depositCtrl.clear();
       _directCostsCtrl.clear();
       _incentivesCtrl.clear();
@@ -866,6 +1269,8 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
       _ownershipTransfers = false;
       _applyShortTermExemption = false;
       _applyLowValueExemption = false;
+      _hasEarlierPossession = false;
+      _rentScheduleMode = 'FIXED';
 
       _propAreaCtrl.clear();
       _propRateCtrl.clear();
@@ -881,6 +1286,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
       _selectedIbrType = 'ANNUALISED';
       _customPaymentDay = null;
     });
+    _isSyncingTenure = false;
   }
 
   @override
@@ -1055,41 +1461,49 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                         ['PROPERTY', 'VEHICLE', 'EQUIPMENT', 'OTHER'],
                         (val) => setState(() => _selectedScope = val!),
                       ),
-                      InkWell(
-                        onTap: () async {
-                          final d = await showDatePicker(
-                            context: context,
-                            initialDate: _commencementCtrl.text.isNotEmpty
-                                ? DateTime.tryParse(_commencementCtrl.text) ??
-                                      DateTime.now()
-                                : DateTime.now(),
-                            firstDate: DateTime(2000),
-                            lastDate: DateTime(2050),
-                          );
-                          if (d != null) {
-                            setState(() {
-                              _commencementCtrl.text = d
-                                  .toIso8601String()
-                                  .split('T')[0];
-                              _updateEndDate();
-                            });
-                          }
-                        },
-                        child: IgnorePointer(
-                          child: _field(
-                            'Commencement Date *',
-                            _commencementCtrl,
-                          ),
-                        ),
+                      _dateField(
+                        'Lease Start Date (DD-MM-YYYY) *',
+                        _commencementCtrl,
+                        hintText: '01-04-2019',
+                        onChanged: _onStartDateChanged,
                       ),
-                      IgnorePointer(
-                        child: _field(
-                          'End Date (Auto-calculated)',
-                          _endDateCtrl,
-                        ),
+                      _dateField(
+                        'Lease End Date (DD-MM-YYYY) *',
+                        _endDateCtrl,
+                        hintText: '31-12-2027',
+                        onChanged: _onEndDateChanged,
                       ),
                     ],
                   ),
+                  const SizedBox(height: 12),
+                  _buildTenureSummaryBanner(),
+                  const SizedBox(height: 8),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    value: _hasEarlierPossession,
+                    onChanged: (v) => setState(() {
+                      _hasEarlierPossession = v == true;
+                      if (!_hasEarlierPossession) _possessionDateCtrl.clear();
+                    }),
+                    title: const Text(
+                      'Possession / keys received earlier for rent-free fit-out? (Depreciation starts on possession date)',
+                      style: TextStyle(fontSize: 13, color: Color(0xFF334155)),
+                    ),
+                  ),
+                  if (_hasEarlierPossession) ...[
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: 340,
+                      child: _dateField(
+                        'Possession / Fit-Out Start Date (DD-MM-YYYY)',
+                        _possessionDateCtrl,
+                        hintText: '01-02-2019',
+                        onChanged: (_) => setState(() {}),
+                      ),
+                    ),
+                  ],
 
                   // --- Scope specific details ---
                   if (_selectedScope != 'OTHER') ...[
@@ -1141,7 +1555,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
 
                   const SizedBox(height: 28),
                   const Text(
-                    'Financial Parameters',
+                    'Tenure & Payment Settings',
                     style: TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w600,
@@ -1154,16 +1568,19 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                     tabletCols: 2,
                     mobileCols: 1,
                     children: [
-                      _field('Term (Months) *', _termCtrl, isNumber: true),
-                      _field('Rent/Payment (₹) *', _rentCtrl, isNumber: true),
+                      _field(
+                        'Lease Tenure (Months) *',
+                        _termCtrl,
+                        isNumber: true,
+                      ),
                       _dropdown(
-                        'Frequency',
+                        'How often do you pay?',
                         _selectedFrequency,
                         ['MONTHLY', 'QUARTERLY', 'SEMI_ANNUAL', 'ANNUAL'],
                         (val) => setState(() => _selectedFrequency = val!),
                       ),
                       _dropdown(
-                        'Payment Timing',
+                        'When is rent paid?',
                         _selectedPaymentTiming,
                         ['END', 'BEGINNING', 'MID', 'CUSTOM'],
                         (val) {
@@ -1177,7 +1594,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                         TextFormField(
                           initialValue: _customPaymentDay?.toString() ?? '',
                           decoration: const InputDecoration(
-                            labelText: 'Day of period (e.g. 15)',
+                            labelText: 'Payment day of month (e.g. 5, 7, 10)',
                             border: OutlineInputBorder(),
                           ),
                           onChanged: (v) =>
@@ -1185,14 +1602,20 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                           keyboardType: TextInputType.number,
                         ),
                       _dropdown(
-                        'IBR Type',
+                        'Discount Rate Basis',
                         _selectedIbrType,
                         ['ANNUALISED', 'PERIOD_SPECIFIC'],
                         (val) => setState(() => _selectedIbrType = val!),
                       ),
-                      _field('IBR Rate (%) *', _rateCtrl, isNumber: true),
+                      _field(
+                        'Annual Borrowing / Discount Rate (% p.a.) *',
+                        _rateCtrl,
+                        isNumber: true,
+                      ),
                     ],
                   ),
+                  const SizedBox(height: 24),
+                  _buildRentScheduleBuilder(),
                   const SizedBox(height: 28),
                   const Text(
                     'Additional Components (Optional)',
@@ -1236,6 +1659,11 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                       _field(
                         'Upfront Prepaid Rent (₹)',
                         _prepaidRentCtrl,
+                        isNumber: true,
+                      ),
+                      _field(
+                        'Advance Rent Adjusted in Final Months (Periods)',
+                        _advanceAdjustedPeriodsCtrl,
                         isNumber: true,
                       ),
                     ],
@@ -1568,7 +1996,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                       ),
                     ),
                     DataCell(Text('${c.termMonths} mo')),
-                    DataCell(Text('₹${c.monthlyPayment.toStringAsFixed(0)}')),
+                    DataCell(Text('₹${formatInr(c.monthlyPayment)}')),
                     DataCell(
                       Text(
                         '${c.discountRate}%${c.ibrType == 'PERIOD_SPECIFIC' ? ' (Per)' : ''}',
@@ -1614,6 +2042,11 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                                 size: 18,
                               ),
                               onPressed: () {
+                                _isSyncingTenure = true;
+                                for (final s in _slabRows) {
+                                  s.dispose();
+                                }
+                                _slabRows.clear();
                                 setState(() {
                                   _editingContractId = c.id;
                                   _showCreateForm = true;
@@ -1621,13 +2054,41 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                                   _refCtrl.text = c.contractReference;
                                   _vendorCtrl.text = c.vendor ?? '';
                                   _termCtrl.text = c.termMonths.toString();
-                                  _rentCtrl.text = c.monthlyPayment.toString();
+                                  _rentCtrl.text = formatInr(c.monthlyPayment);
                                   _rateCtrl.text = c.discountRate.toString();
                                   _commencementCtrl.text =
-                                      c.commencementDate
-                                          ?.toIso8601String()
-                                          .split('T')[0] ??
-                                      '';
+                                      formatDateDdMmYyyy(c.commencementDate);
+                                  _endDateCtrl.text = formatDateDdMmYyyy(
+                                    c.endDate ??
+                                        (c.commencementDate != null &&
+                                                c.termMonths > 0
+                                            ? computeInclusiveEndDate(
+                                                c.commencementDate!,
+                                                c.termMonths,
+                                              )
+                                            : null),
+                                  );
+                                  _hasEarlierPossession =
+                                      c.possessionDate != null;
+                                  _possessionDateCtrl.text =
+                                      formatDateDdMmYyyy(c.possessionDate);
+                                  _advanceAdjustedPeriodsCtrl.text =
+                                      c.advanceAdjustedPeriods > 0
+                                          ? c.advanceAdjustedPeriods.toString()
+                                          : '';
+                                  _rentScheduleMode = c.rentSlabs.isNotEmpty
+                                      ? 'CUSTOM_SLABS'
+                                      : c.rentScheduleMode;
+                                  for (final s in c.rentSlabs) {
+                                    _slabRows.add(
+                                      _RentSlabRowState(
+                                        from: formatDateStrDdMmYyyy(s.fromDate),
+                                        to: formatDateStrDdMmYyyy(s.toDate),
+                                        amount: formatInr(s.amount),
+                                        label: s.label,
+                                      ),
+                                    );
+                                  }
                                   _depositCtrl.text = c.securityDeposit
                                       .toString();
                                   _directCostsCtrl.text = c.initialDirectCosts
@@ -1663,6 +2124,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                                         c.assetDetails['serial'] ?? '';
                                   }
                                 });
+                                _isSyncingTenure = false;
                               },
                             )
                           else if (c.status != 'TERMINATED')
@@ -1876,12 +2338,31 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
               runSpacing: 12,
               children: [
                 _detailItem(
-                  'Commencement',
-                  c.commencementDate?.toIso8601String().split('T')[0] ?? 'N/A',
+                  'Start Date',
+                  c.commencementDate != null
+                      ? formatDateDdMmYyyy(c.commencementDate)
+                      : 'N/A',
                 ),
                 _detailItem(
-                  'IBR',
-                  '${c.discountRate}% ${c.ibrType == 'PERIOD_SPECIFIC' ? '(Periodic)' : '(Ann.)'}',
+                  'End Date',
+                  c.endDate != null
+                      ? formatDateDdMmYyyy(c.endDate)
+                      : (c.commencementDate != null && c.termMonths > 0
+                            ? formatDateDdMmYyyy(
+                                computeInclusiveEndDate(
+                                  c.commencementDate!,
+                                  c.termMonths,
+                                ),
+                              )
+                            : 'N/A'),
+                ),
+                _detailItem(
+                  'Payment Timing',
+                  _friendlyOptionLabels[c.paymentTiming] ?? c.paymentTiming,
+                ),
+                _detailItem(
+                  'Annual Discount Rate',
+                  '${c.discountRate}% ${c.ibrType == 'PERIOD_SPECIFIC' ? '(Periodic)' : '(p.a.)'}',
                 ),
                 _detailItem(
                   'Direct Costs',
@@ -1904,6 +2385,71 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
               ],
             ),
           ),
+
+          if (c.rentSlabs.isNotEmpty) ...[
+            const Padding(padding: EdgeInsets.only(top: 16), child: Divider()),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Date-wise Rent Slabs (As per Lease Deed)',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFF334155),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  ...c.rentSlabs.map(
+                    (s) => Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 3),
+                      child: Row(
+                        children: [
+                          SizedBox(
+                            width: 195,
+                            child: Text(
+                              '${formatDateStrDdMmYyyy(s.fromDate)}  →  ${s.toDate != null ? formatDateStrDdMmYyyy(s.toDate) : 'End'}',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w500,
+                                color: Color(0xFF475569),
+                              ),
+                            ),
+                          ),
+                          Text(
+                            s.amount == 0
+                                ? '₹0 (Rent-Free)'
+                                : '₹${formatInr(s.amount)}',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: s.amount == 0
+                                  ? const Color(0xFF059669)
+                                  : const Color(0xFF0F172A),
+                            ),
+                          ),
+                          if (s.label.isNotEmpty) ...[
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                s.label,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: Color(0xFF64748B),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
 
           if (c.assetDetails.isNotEmpty) ...[
             const Padding(padding: EdgeInsets.only(top: 16), child: Divider()),
@@ -2020,7 +2566,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                   ),
                   const SizedBox(height: 12),
                   Text(
-                    'Terminated on: ${c.terminationDate!.toIso8601String().split('T')[0]}',
+                    'Terminated on: ${formatDateDdMmYyyy(c.terminationDate)}',
                   ),
                   Text('Reason: ${c.terminationReason}'),
                   if (c.terminationGainLoss != null)
@@ -2086,6 +2632,12 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                           monthlyPayment: c.monthlyPayment,
                           initialDiscountRate: c.discountRate,
                           commencementDate: c.commencementDate,
+                          endDate: c.endDate,
+                          possessionDate: c.possessionDate,
+                          rentSlabs: c.rentSlabs.isNotEmpty
+                              ? c.rentSlabs.map((s) => s.toJson()).toList()
+                              : null,
+                          advanceAdjustedPeriods: c.advanceAdjustedPeriods,
                           initialDirectCosts: c.initialDirectCosts,
                           prepaidLeasePayments: c.prepaidLeasePayments,
                           leaseIncentives: c.leaseIncentives,
@@ -2279,11 +2831,11 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
     'QUARTERLY': 'Quarterly',
     'SEMI_ANNUAL': 'Half-yearly',
     'ANNUAL': 'Yearly',
-    'END': 'End of period (in arrears)',
-    'BEGINNING': 'Start of period (in advance)',
-    'MID': 'Middle of period',
-    'CUSTOM': 'Specific day of month',
-    'ANNUALISED': 'Annual rate (most common)',
+    'END': 'In Arrears — End of period (e.g. 30th/31st)',
+    'BEGINNING': 'In Advance — Start of period (e.g. 1st of month)',
+    'MID': 'Mid-period (15th of month)',
+    'CUSTOM': 'Specific day of month (e.g. 5th, 7th, 10th)',
+    'ANNUALISED': 'Annual rate (% p.a. — most common)',
     'PERIOD_SPECIFIC': 'Rate per payment period',
   };
 
@@ -2325,10 +2877,9 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
           SizedBox(width: 10),
           Expanded(
             child: Text(
-              'Only 5 fields are required (marked *): Title, Commencement Date, Term, Rent and IBR. '
-              'Everything else is optional — leave it blank if it does not apply.\n'
-              'IBR tip: use the rate your company would pay to borrow for a similar term and security '
-              '(listed Indian corporates typically 8.5%–11%). Your auditor will ask how it was derived, so note the source.',
+              'Only 5 basics are needed (marked *): Title, Lease Start Date, End Date (or Months), Rent Amount, and Annual Discount Rate. '
+              'Type dates as DD-MM-YYYY (e.g. 01-04-2019) or click the calendar icon. Amounts accept Indian commas like 1,39,475.\n'
+              'Multi-escalation deed? Switch to "Custom Date-wise Slabs" below — or click "Try 2019–2027 Example" to see a 4-slab advance lease.',
               style: TextStyle(
                 fontSize: 12.5,
                 color: Color(0xFF3730A3),
@@ -2338,6 +2889,348 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildTenureSummaryBanner() {
+    final start = parseFlexibleDate(_commencementCtrl.text);
+    final end = parseFlexibleDate(_endDateCtrl.text);
+    if (start == null || end == null || end.isBefore(start)) {
+      return const SizedBox.shrink();
+    }
+    final summary = computeTenureSummary(start, end);
+    final lastAdv = _computeLastAdvancePaymentDateLabel();
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF0FDF4),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: const Color(0xFFBBF7D0)),
+      ),
+      child: Wrap(
+        spacing: 16,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.event_available, size: 16, color: Color(0xFF15803D)),
+              const SizedBox(width: 6),
+              Text(
+                'Tenure: ${summary.label}',
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF166534),
+                ),
+              ),
+            ],
+          ),
+          if (summary.extraDays > 0)
+            const Text(
+              'Broken stub month will be pro-rated automatically',
+              style: TextStyle(fontSize: 12, color: Color(0xFF15803D)),
+            ),
+          if (lastAdv.isNotEmpty)
+            Text(
+              'Last advance payment due on $lastAdv',
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: Color(0xFF1D4ED8),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRentScheduleBuilder() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
+            runSpacing: 8,
+            children: [
+              const Text(
+                'Rent & Escalation Schedule (As per Lease Deed)',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF0F172A),
+                ),
+              ),
+              TextButton.icon(
+                onPressed: _loadMultiSlabExample,
+                icon: const Icon(Icons.auto_fix_high, size: 16),
+                label: const Text('Try 2019–2027 Example'),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ChoiceChip(
+                label: const Text('1. Fixed Rent'),
+                selected: _rentScheduleMode == 'FIXED',
+                onSelected: (_) => setState(() => _rentScheduleMode = 'FIXED'),
+                selectedColor: const Color(0xFFEEF2FF),
+              ),
+              ChoiceChip(
+                label: const Text('2. Regular % Escalation'),
+                selected: _rentScheduleMode == 'PERCENT_ESCALATION',
+                onSelected: (_) =>
+                    setState(() => _rentScheduleMode = 'PERCENT_ESCALATION'),
+                selectedColor: const Color(0xFFEEF2FF),
+              ),
+              ChoiceChip(
+                label: const Text('3. Custom Date-wise Slabs & Holidays'),
+                selected: _rentScheduleMode == 'CUSTOM_SLABS',
+                onSelected: (_) {
+                  _ensureInitialSlabs();
+                  setState(() => _rentScheduleMode = 'CUSTOM_SLABS');
+                },
+                selectedColor: const Color(0xFFEEF2FF),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          if (_rentScheduleMode == 'FIXED')
+            ResponsiveGrid(
+              desktopCols: 3,
+              tabletCols: 2,
+              mobileCols: 1,
+              children: [
+                _field(
+                  'Periodic Rent Amount (₹) *',
+                  _rentCtrl,
+                  isNumber: true,
+                ),
+                _field(
+                  'Upfront Rent-Free Periods (0 = none)',
+                  _rentFreeCtrl,
+                  isNumber: true,
+                ),
+              ],
+            )
+          else if (_rentScheduleMode == 'PERCENT_ESCALATION') ...[
+            ResponsiveGrid(
+              desktopCols: 4,
+              tabletCols: 2,
+              mobileCols: 1,
+              children: [
+                _field(
+                  'Starting Rent (₹) *',
+                  _rentCtrl,
+                  isNumber: true,
+                ),
+                _field(
+                  'Escalation Hike (%)',
+                  _escalationRateCtrl,
+                  isNumber: true,
+                ),
+                _field(
+                  'Hike Every (Months)',
+                  _escalationFreqCtrl,
+                  isNumber: true,
+                ),
+                _field(
+                  'Upfront Rent-Free Periods',
+                  _rentFreeCtrl,
+                  isNumber: true,
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: _generateSlabsFromFormula,
+              icon: const Icon(Icons.table_rows, size: 16),
+              label: const Text('Customize Dates / Rounded Amounts in Table →'),
+            ),
+          ] else ...[
+            const Text(
+              'Enter each rent slab exactly as printed in your agreement (dates in DD-MM-YYYY). '
+              'Changing a row\'s From Date auto-closes the previous row to the day before. Use ₹0 for rent-free holidays.',
+              style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+            ),
+            const SizedBox(height: 12),
+            for (int i = 0; i < _slabRows.length; i++) _buildSlabRowCard(i),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 10,
+              runSpacing: 8,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => _addSlabRow(isRentFree: false),
+                  icon: const Icon(Icons.add, size: 16),
+                  label: const Text('+ Add Rent Change / Escalation'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => _addSlabRow(isRentFree: true),
+                  icon: const Icon(Icons.beach_access_outlined, size: 16),
+                  label: const Text('+ Add Rent-Free Holiday'),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSlabRowCard(int i) {
+    final row = _slabRows[i];
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(
+                'Slab ${i + 1}',
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF4F46E5),
+                ),
+              ),
+              const Spacer(),
+              if (i > 0) ...[
+                for (final pct in [5.0, 10.0, 15.0])
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ActionChip(
+                      label: Text('+${pct.toInt()}%'),
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      onPressed: () => _applyQuickEscalation(i, pct),
+                    ),
+                  ),
+                ActionChip(
+                  label: const Text('₹0 Free'),
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  onPressed: () => setState(() {
+                    row.amountCtrl.text = '0';
+                    row.labelCtrl.text = 'Rent-Free Holiday';
+                  }),
+                ),
+              ],
+              if (_slabRows.length > 1)
+                IconButton(
+                  tooltip: 'Remove slab',
+                  icon: const Icon(Icons.delete_outline, size: 18, color: Color(0xFFEF4444)),
+                  visualDensity: VisualDensity.compact,
+                  onPressed: () => _removeSlabRow(i),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ResponsiveGrid(
+            desktopCols: 4,
+            tabletCols: 2,
+            mobileCols: 1,
+            children: [
+              _dateField(
+                'From Date (DD-MM-YYYY)',
+                row.fromCtrl,
+                hintText: '01-04-2019',
+                onChanged: (d) => _onSlabFromChanged(i, d),
+              ),
+              _dateField(
+                'To Date (DD-MM-YYYY)',
+                row.toCtrl,
+                hintText: '31-10-2021',
+                onChanged: (d) => _onSlabToChanged(i, d),
+              ),
+              _field(
+                'Rent per Period (₹)',
+                row.amountCtrl,
+                isNumber: true,
+              ),
+              _field(
+                'Remark / Note (Optional)',
+                row.labelCtrl,
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _dateField(
+    String label,
+    TextEditingController ctrl, {
+    String hintText = 'DD-MM-YYYY',
+    ValueChanged<DateTime?>? onChanged,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: const TextStyle(
+            fontWeight: FontWeight.w600,
+            fontSize: 12,
+            color: Color(0xFF475569),
+          ),
+        ),
+        const SizedBox(height: 6),
+        TextFormField(
+          controller: ctrl,
+          keyboardType: TextInputType.datetime,
+          style: const TextStyle(color: Color(0xFF0F172A), fontSize: 13),
+          onChanged: (_) => onChanged?.call(parseFlexibleDate(ctrl.text)),
+          decoration: InputDecoration(
+            hintText: hintText,
+            isDense: true,
+            border: const OutlineInputBorder(),
+            suffixIcon: IconButton(
+              tooltip: 'Pick date',
+              icon: const Icon(Icons.calendar_today, size: 16, color: Color(0xFF64748B)),
+              onPressed: () async {
+                final initial = parseFlexibleDate(ctrl.text) ?? DateTime.now();
+                final d = await showDatePicker(
+                  context: context,
+                  initialDate: initial.isBefore(DateTime(2000))
+                      ? DateTime(2000)
+                      : (initial.isAfter(DateTime(2050))
+                            ? DateTime(2050)
+                            : initial),
+                  firstDate: DateTime(2000),
+                  lastDate: DateTime(2050),
+                );
+                if (d != null) {
+                  ctrl.text = formatDateDdMmYyyy(d);
+                  onChanged?.call(d);
+                }
+              },
+            ),
+          ),
+        ),
+      ],
     );
   }
 

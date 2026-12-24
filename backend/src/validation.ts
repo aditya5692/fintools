@@ -1,6 +1,17 @@
 import { z } from 'zod';
+import { isFlexibleDateString, normalizeDateToIso } from './helpers';
 
-const isoDatePrefix = z.string().regex(/^\d{4}-\d{2}-\d{2}/, 'Must start with YYYY-MM-DD');
+const flexibleIsoDate = z
+    .string()
+    .refine((v) => isFlexibleDateString(v.trim()), 'Date must be DD-MM-YYYY or YYYY-MM-DD')
+    .transform((v) => normalizeDateToIso(v.trim()));
+
+const rentSlabSchema = z.object({
+    fromDate: flexibleIsoDate,
+    toDate: flexibleIsoDate.optional(),
+    amount: z.number().min(0),
+    label: z.string().optional(),
+});
 
 // Common lease fields shared across endpoints
 const leaseBaseSchema = z.object({
@@ -15,7 +26,12 @@ const leaseBaseSchema = z.object({
     monthlyPayment: z.number().min(0).optional().default(0),
     cashFlows: z.array(z.number().min(0)).optional(),
     initialDiscountRate: z.number().min(0).optional().default(5.0),
-    commencementDate: isoDatePrefix.optional(),
+    commencementDate: flexibleIsoDate.optional(),
+    endDate: flexibleIsoDate.optional(),
+    possessionDate: flexibleIsoDate.optional(),
+    rentSlabs: z.array(rentSlabSchema).optional(),
+    advanceAdjustedPeriods: z.number().int().min(0).optional().default(0),
+    proRataBrokenPeriods: z.boolean().optional().default(true),
     initialDirectCosts: z.number().min(0).optional().default(0),
     prepaidLeasePayments: z.number().min(0).optional().default(0),
     leaseIncentives: z.number().min(0).optional().default(0),
@@ -120,8 +136,8 @@ export const portfolioExportSchema = z.object({
 
 export const reportingSchema = z.object({
     body: z.object({
-        reportingDate: isoDatePrefix.optional(),
-        periodStartDate: isoDatePrefix.optional(),
+        reportingDate: flexibleIsoDate.optional(),
+        periodStartDate: flexibleIsoDate.optional(),
         taxRate: z.number().min(0).max(100).optional().default(25.0),
         leases: z.array(z.any()),
     }),
@@ -137,8 +153,8 @@ export const transitionSchema = z.object({
             'IND_AS_101_IPO',
             'MID_STREAM_CUTOVER',
         ]).optional().default('MODIFIED_RETROSPECTIVE_C8B2'),
-        transitionDate: z.string(),
-        originalStartDate: z.string().optional(),
+        transitionDate: flexibleIsoDate,
+        originalStartDate: flexibleIsoDate.optional(),
         remainingPayments: z.array(z.number()).optional(),
         fullCashFlows: z.array(z.number()).optional(),
         ibr: z.number().min(0).optional(),
@@ -161,7 +177,7 @@ export const transitionSchema = z.object({
 
 export const bulkMigrationSchema = z.object({
     body: z.object({
-        cutoverDate: z.string().min(8),
+        cutoverDate: flexibleIsoDate,
         targetTotalLiability: z.number().min(0).nullable().optional(),
         targetTotalRou: z.number().min(0).nullable().optional(),
         reconciliationMode: z
@@ -226,7 +242,7 @@ export const bulkAdoptionSchema = z.object({
                 'FULL_RETROSPECTIVE',
             ])
             .default('MODIFIED_RETROSPECTIVE_C8B2'),
-        transitionDate: z.string().min(8),
+        transitionDate: flexibleIsoDate,
         defaultIBR: z.number().min(0).max(100).optional().default(9.0),
         taxRate: z.number().min(0).max(100).optional().default(25.0),
         applyShortTermExpedient: z.boolean().optional().default(true),
@@ -294,7 +310,7 @@ export const subleaseSchema = z.object({
         headLeaseRemainingRou: z.number().min(0),
         headLeaseRemainingTermMonths: z.number().int().positive(),
         headLeaseIbr: z.number().min(0),
-        subleaseStartDate: isoDatePrefix,
+        subleaseStartDate: flexibleIsoDate,
         subleaseTermMonths: z.number().int().positive(),
         subleaseCashFlows: z.array(z.number().min(0)).min(1),
         subleaseImplicitRate: z.number().min(0).optional(),
@@ -315,7 +331,7 @@ export const saleLeasebackSchema = z.object({
         hasVariableLeasePayments: z.boolean().optional().default(false),
         actualVariablePayments: z.array(z.number().min(0)).optional(),
         sellerLesseeIbr: z.number().min(0),
-        commencementDate: isoDatePrefix,
+        commencementDate: flexibleIsoDate,
         periodsPerYear: z.number().int().positive().optional().default(12),
         paymentTiming: z.enum(['END', 'BEGINNING']).optional().default('END'),
     }),
@@ -331,7 +347,7 @@ export const lessorSchema = z.object({
         unguaranteedResidualValue: z.number().min(0).optional().default(0),
         interestRateImplicitInLease: z.number().min(0),
         initialDirectCosts: z.number().min(0).optional().default(0),
-        commencementDate: isoDatePrefix,
+        commencementDate: flexibleIsoDate,
         periodsPerYear: z.number().int().positive().optional().default(12),
         paymentTiming: z.enum(['END', 'BEGINNING']).optional().default('END'),
         ownershipTransfersAtEnd: z.boolean().optional().default(false),
@@ -342,7 +358,7 @@ export const lessorSchema = z.object({
 
 export const periodLockSchema = z.object({
     body: z.object({
-        lockedUntil: isoDatePrefix,
+        lockedUntil: flexibleIsoDate,
         reason: z.string().optional(),
     }),
 });

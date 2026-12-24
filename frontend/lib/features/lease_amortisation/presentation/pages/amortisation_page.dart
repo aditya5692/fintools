@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import '../../../../core/utils/formatters.dart';
 import '../../../../core/widgets/responsive_widgets.dart';
 import '../../../../core/providers/notifications_provider.dart';
 import '../../../audit/data/audit_service.dart';
@@ -381,7 +382,9 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
       final payment = ((row['payment'] as num?) ?? 0).toDouble();
       final interest = ((row['interest'] as num?) ?? 0).toDouble();
       final closing = ((row['closingBalance'] as num?) ?? 0).toDouble();
-      final principal = payment - interest;
+      final principal =
+          ((row['principalReduction'] as num?)?.toDouble()) ??
+          (payment - interest);
       final revisedOpeningRou = ((row['openingRou'] as num?) ?? 0).toDouble();
       final closingRou = ((row['closingRou'] as num?) ?? 0).toDouble();
       final depreciation = ((row['depreciation'] as num?) ?? 0).toDouble();
@@ -425,9 +428,11 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
             : ((payment - prevPayment).abs() > 0.5
                   ? 'Rent ₹${_fmt(prevPayment)} → ₹${_fmt(payment)}'
                   : 'Lease Remeasured');
-        final modDate = row['date']?.toString() ??
-            modRec?.effectiveDate.toIso8601String().split('T').first ??
-            'P$periodNum';
+        final modDate = row['date'] != null
+            ? formatDateStrDdMmYyyy(row['date'])
+            : (modRec != null
+                  ? formatDateDdMmYyyy(modRec.effectiveDate)
+                  : 'P$periodNum');
 
         detectedSummaries.add(
           'Effective $modDate (P$periodNum): $reasonText · Liab Remeas. ${_signedAmt(liabAdj)} · ROU Remeas. ${_signedAmt(rouAdj)} · P$periodNum Interest ₹${_fmt(interest)}, Principal ₹${_fmt(principal)}, Dep. ₹${_fmt(depreciation)}',
@@ -435,7 +440,7 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
       }
 
       final dateLabel = row['date'] != null
-          ? '${row['date']} (P$periodNum)'
+          ? '${formatDateStrDdMmYyyy(row['date'])} (P$periodNum)'
           : 'Period $periodNum';
 
       tableRows.add(
@@ -644,6 +649,12 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                           monthlyPayment: c.monthlyPayment,
                           initialDiscountRate: c.discountRate,
                           commencementDate: c.commencementDate,
+                          endDate: c.endDate,
+                          possessionDate: c.possessionDate,
+                          rentSlabs: c.rentSlabs.isNotEmpty
+                              ? c.rentSlabs.map((s) => s.toJson()).toList()
+                              : null,
+                          advanceAdjustedPeriods: c.advanceAdjustedPeriods,
                           initialDirectCosts: c.initialDirectCosts,
                           prepaidLeasePayments: c.prepaidLeasePayments,
                           leaseIncentives: c.leaseIncentives,
@@ -1098,7 +1109,9 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
 
                 final payment = row['payment']!;
                 final interest = row['interest']!;
-                final principal = payment - interest;
+                final principal =
+          ((row['principalReduction'] as num?)?.toDouble()) ??
+          (payment - interest);
                 final liabRemeas = row['liabRemeas']!;
                 final rouRemeas = row['rouRemeas']!;
 

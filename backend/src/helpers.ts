@@ -98,16 +98,38 @@ export function addMonthsSafe(date: Date, months: number): Date {
 }
 
 /**
- * Parses an ISO date string ('YYYY-MM-DD' or full ISO timestamp) into a UTC midnight Date.
+ * Checks whether a string matches YYYY-MM-DD (or full ISO timestamp) or DD-MM-YYYY / DD/MM/YYYY.
+ */
+export function isFlexibleDateString(val: string): boolean {
+    const trimmed = String(val || '').trim();
+    return /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/.test(trimmed) || /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/.test(trimmed);
+}
+
+/**
+ * Parses an ISO date string ('YYYY-MM-DD' or full ISO timestamp) OR a DD-MM-YYYY / DD/MM/YYYY
+ * string into a UTC midnight Date.
  */
 export function parseIsoDateUTC(dateInput: string | Date): Date {
     if (dateInput instanceof Date) {
         return new Date(Date.UTC(dateInput.getUTCFullYear(), dateInput.getUTCMonth(), dateInput.getUTCDate()));
     }
-    const isoPart = String(dateInput).split('T')[0];
-    const [y, m, d] = isoPart.split('-').map(Number);
-    if (!y || !m || !d) return new Date(dateInput);
-    return new Date(Date.UTC(y, m - 1, d));
+    const trimmed = String(dateInput).trim();
+    const dmyMatch = trimmed.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+    if (dmyMatch) {
+        const d = Number(dmyMatch[1]);
+        const m = Number(dmyMatch[2]);
+        const y = Number(dmyMatch[3]);
+        return new Date(Date.UTC(y, m - 1, d));
+    }
+    const isoPart = trimmed.split('T')[0];
+    const ymdMatch = isoPart.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+    if (ymdMatch) {
+        const y = Number(ymdMatch[1]);
+        const m = Number(ymdMatch[2]);
+        const d = Number(ymdMatch[3]);
+        return new Date(Date.UTC(y, m - 1, d));
+    }
+    return new Date(dateInput);
 }
 
 export function formatIsoDateUTC(date: Date): string {
@@ -115,6 +137,30 @@ export function formatIsoDateUTC(date: Date): string {
     const m = (date.getUTCMonth() + 1).toString().padStart(2, '0');
     const d = date.getUTCDate().toString().padStart(2, '0');
     return `${y}-${m}-${d}`;
+}
+
+/**
+ * Normalizes any flexible date string (DD-MM-YYYY, DD/MM/YYYY, YYYY-MM-DD, ISO) to 'YYYY-MM-DD'.
+ */
+export function normalizeDateToIso(dateInput: string | Date): string {
+    const parsed = parseIsoDateUTC(dateInput);
+    if (isNaN(parsed.getTime())) return String(dateInput);
+    return formatIsoDateUTC(parsed);
+}
+
+/**
+ * Formats a Date or date string into human-readable 'DD-MM-YYYY'.
+ * Returns '' for empty/null values, or the original string if unparseable.
+ */
+export function formatDdMmYyyy(dateInput?: string | Date | null): string {
+    if (dateInput == null || dateInput === '') return '';
+    if (typeof dateInput === 'string' && !isFlexibleDateString(dateInput)) return dateInput;
+    const parsed = parseIsoDateUTC(dateInput);
+    if (isNaN(parsed.getTime())) return String(dateInput);
+    const d = parsed.getUTCDate().toString().padStart(2, '0');
+    const m = (parsed.getUTCMonth() + 1).toString().padStart(2, '0');
+    const y = parsed.getUTCFullYear().toString().padStart(4, '0');
+    return `${d}-${m}-${y}`;
 }
 
 /**
@@ -186,12 +232,142 @@ export function computeElapsedPeriods(
     return Math.max(0, Math.floor(fullMonths / monthsPerPeriod));
 }
 
-// ─── Variable / Escalating Cash Flow Builder ─────────────────────────────────
+// ─── Variable / Escalating / Multi-Slab Cash Flow Builder ────────────────────
+
+export interface RentSlabInput {
+    fromDate: string;   // 'YYYY-MM-DD' or 'DD-MM-YYYY'
+    toDate?: string;    // 'YYYY-MM-DD' or 'DD-MM-YYYY' (inclusive)
+    amount: number;     // Periodic rent (0 = rent-free holiday)
+    label?: string;
+}
+
+export interface LeaseDateTermResult {
+    termMonths: number;
+    totalPeriods: number;
+    firstPeriodFraction: number;
+    lastPeriodFraction: number;
+    periodStartDates: string[];
+}
+
+/**
+ * Computes exact tenure, number of payment periods, broken-period pro-rata fractions,
+ * and exact period start dates from inclusive commencement & end dates.
+ * Example: '01-04-2019' to '31-12-2027' (monthly) -> 105 months, 105 periods, exact fractions = 1.
+ */
+export function computeLeaseTermFromDates(
+    commencementDate: string,
+    endDate: string,
+    periodsPerYear: number = 12
+): LeaseDateTermResult {
+    const start = parseIsoDateUTC(commencementDate);
+    const end = parseIsoDateUTC(endDate);
+    const endExclusive = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate() + 1));
+    const monthsPerPeriod = Math.max(1, Math.round(12 / (periodsPerYear || 12)));
+
+    if (isNaN(start.getTime()) || isNaN(end.getTime()) || endExclusive <= start) {
+        return {
+            termMonths: monthsPerPeriod,
+            totalPeriods: 1,
+            firstPeriodFraction: 1,
+            lastPeriodFraction: 1,
+            periodStartDates: [formatIsoDateUTC(isNaN(start.getTime()) ? new Date() : start)],
+        };
+    }
+
+    // 1. Exact boundary match (e.g. 01-04-2019 to 31-12-2027 -> endExclusive is 01-01-2028)
+    if (endExclusive.getUTCDate() === start.getUTCDate()) {
+        const exactMonths = Math.max(
+            1,
+            (endExclusive.getUTCFullYear() - start.getUTCFullYear()) * 12 +
+            (endExclusive.getUTCMonth() - start.getUTCMonth())
+        );
+        const totalPeriods = computeTotalPeriods(exactMonths, periodsPerYear);
+        const periodStartDates = Array.from({ length: totalPeriods }, (_, i) =>
+            formatIsoDateUTC(addMonthsSafe(start, monthsPerPeriod * i))
+        );
+        return {
+            termMonths: exactMonths,
+            totalPeriods,
+            firstPeriodFraction: 1,
+            lastPeriodFraction: 1,
+            periodStartDates,
+        };
+    }
+
+    // 2. Mid-month move-in aligned to month-end expiry (monthly only)
+    if (periodsPerYear === 12 && start.getUTCDate() > 1 && endExclusive.getUTCDate() === 1) {
+        const daysInStartMonth = new Date(
+            Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0)
+        ).getUTCDate();
+        const stubDays = daysInStartMonth - start.getUTCDate() + 1;
+        const firstPeriodFraction = stubDays / daysInStartMonth;
+        const nextMonth1st = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1));
+        const remainingFullMonths = Math.max(
+            0,
+            (endExclusive.getUTCFullYear() - nextMonth1st.getUTCFullYear()) * 12 +
+            (endExclusive.getUTCMonth() - nextMonth1st.getUTCMonth())
+        );
+        const termMonths = 1 + remainingFullMonths;
+        const periodStartDates = [
+            formatIsoDateUTC(start),
+            ...Array.from({ length: remainingFullMonths }, (_, i) =>
+                formatIsoDateUTC(addMonthsSafe(nextMonth1st, i))
+            ),
+        ];
+        return {
+            termMonths,
+            totalPeriods: termMonths,
+            firstPeriodFraction,
+            lastPeriodFraction: 1,
+            periodStartDates,
+        };
+    }
+
+    // 3. General / trailing broken-period case
+    const periodStartDates: string[] = [];
+    let fullPeriods = 0;
+    let cursor = start;
+    while (true) {
+        const nextBoundary = addMonthsSafe(start, monthsPerPeriod * (fullPeriods + 1));
+        if (nextBoundary <= endExclusive) {
+            periodStartDates.push(formatIsoDateUTC(cursor));
+            fullPeriods += 1;
+            cursor = nextBoundary;
+        } else {
+            break;
+        }
+    }
+
+    let lastPeriodFraction = 1;
+    let hasTrailingStub = false;
+    if (cursor < endExclusive) {
+        hasTrailingStub = true;
+        periodStartDates.push(formatIsoDateUTC(cursor));
+        const nextFullEnd = addMonthsSafe(cursor, monthsPerPeriod);
+        const fullPeriodDays = Math.max(1, daysBetween(cursor, nextFullEnd));
+        lastPeriodFraction = Math.min(1, daysBetween(cursor, endExclusive) / fullPeriodDays);
+    }
+
+    const totalPeriods = Math.max(1, fullPeriods + (hasTrailingStub ? 1 : 0));
+    const termMonths = Math.max(1, fullPeriods * monthsPerPeriod + (hasTrailingStub ? monthsPerPeriod : 0));
+    return {
+        termMonths,
+        totalPeriods,
+        firstPeriodFraction: 1,
+        lastPeriodFraction,
+        periodStartDates,
+    };
+}
 
 export interface CashFlowBuilderOptions {
     termMonths: number;
     basePayment: number;
     periodsPerYear: number;
+    commencementDate?: string;
+    endDate?: string;
+    rentSlabs?: RentSlabInput[];
+    advanceAdjustedPeriods?: number;    // Final N periods set to 0 (adjusted from Day-1 advance)
+    proRataBrokenPeriods?: boolean;     // Default true
     explicitCashFlows?: number[];
     rentFreePeriods?: number;
     escalationRate?: number;            // e.g., 5.0 for 5% escalation
@@ -209,49 +385,154 @@ export interface CashFlowBuilderOptions {
     extensionReasonablyCertain?: boolean;
 }
 
+export interface DetailedCashFlowsResult {
+    flows: number[];
+    periodStartDates?: string[];
+    advanceAdjustedAmount: number;
+    effectiveTermMonths: number;
+}
+
 /**
- * Generates the exact per-period lease payment cash flow array under Ind AS 116.27,
- * handling rent-free periods, escalations, non-lease component separation,
- * blocked GST/VAT, purchase options, RVG, and reasonably certain extensions.
+ * Generates per-period lease payment cash flows AND exact period start dates /
+ * advance-rent adjustment totals under Ind AS 116.27.
  */
-export function buildLeaseCashFlows(opts: CashFlowBuilderOptions): number[] {
+export function buildLeaseCashFlowsDetailed(opts: CashFlowBuilderOptions): DetailedCashFlowsResult {
     const periodsPerYear = opts.periodsPerYear || 12;
-    const monthsPerPeriod = 12 / periodsPerYear;
+    const monthsPerPeriod = Math.max(1, 12 / periodsPerYear);
 
     if (opts.explicitCashFlows && opts.explicitCashFlows.length > 0) {
-        return opts.explicitCashFlows.map(v => new Decimal(v).toDecimalPlaces(4).toNumber());
+        return {
+            flows: opts.explicitCashFlows.map(v => new Decimal(v).toDecimalPlaces(4).toNumber()),
+            advanceAdjustedAmount: 0,
+            effectiveTermMonths: Math.round(opts.explicitCashFlows.length * monthsPerPeriod),
+        };
     }
 
-    const effectiveTermMonths =
-        opts.termMonths + (opts.extensionReasonablyCertain && opts.extensionMonths ? opts.extensionMonths : 0);
-    const totalPeriods = computeTotalPeriods(effectiveTermMonths, periodsPerYear);
+    const useProRata = opts.proRataBrokenPeriods !== false;
+    const dateInfo = (opts.commencementDate && opts.endDate)
+        ? computeLeaseTermFromDates(opts.commencementDate, opts.endDate, periodsPerYear)
+        : null;
+
+    const extPeriods = (opts.extensionReasonablyCertain && opts.extensionMonths)
+        ? Math.max(0, Math.round(opts.extensionMonths / monthsPerPeriod))
+        : 0;
+
+    const basePeriods = dateInfo
+        ? dateInfo.totalPeriods
+        : computeTotalPeriods(opts.termMonths, periodsPerYear);
+    const totalPeriods = Math.max(1, basePeriods + extPeriods);
+    const effectiveTermMonths = dateInfo
+        ? dateInfo.termMonths + (opts.extensionReasonablyCertain && opts.extensionMonths ? opts.extensionMonths : 0)
+        : opts.termMonths + (opts.extensionReasonablyCertain && opts.extensionMonths ? opts.extensionMonths : 0);
+
+    // Build periodStartDates array when endDate is provided (extending past endDate if needed)
+    let periodStartDates: string[] | undefined;
+    if (dateInfo) {
+        periodStartDates = [...dateInfo.periodStartDates];
+        const mppInt = Math.round(monthsPerPeriod);
+        while (periodStartDates.length < totalPeriods) {
+            const lastStart = parseIsoDateUTC(periodStartDates[periodStartDates.length - 1]);
+            periodStartDates.push(formatIsoDateUTC(addMonthsSafe(lastStart, mppInt)));
+        }
+    }
 
     const rentFree = Math.max(0, opts.rentFreePeriods || 0);
-    const escRate = (opts.escalationRate || 0) / 100;
-    const escFixed = opts.escalationFixedAmount || 0;
-    const escFreqPeriods = Math.max(1, Math.round((opts.escalationFrequencyMonths || 12) / monthsPerPeriod));
     const nonLeaseDed = opts.combineNonLeaseComponents ? 0 : Math.max(0, opts.nonLeaseComponent || 0);
     const gstMultiplier = new Decimal(1).plus(new Decimal(opts.nonRecoverableGstRate || 0).dividedBy(100));
 
     const flows: number[] = [];
-    for (let i = 0; i < totalPeriods; i++) {
-        if (i < rentFree) {
-            flows.push(0);
-            continue;
+
+    if (opts.rentSlabs && opts.rentSlabs.length > 0) {
+        const normalizedSlabs = opts.rentSlabs
+            .map(s => ({
+                fromDate: normalizeDateToIso(s.fromDate),
+                toDate: s.toDate ? normalizeDateToIso(s.toDate) : undefined,
+                amount: Number(s.amount) || 0,
+                label: s.label,
+            }))
+            .sort((a, b) => a.fromDate.localeCompare(b.fromDate));
+
+        const baseStartDate = parseIsoDateUTC(opts.commencementDate || new Date().toISOString());
+        const mppInt = Math.round(monthsPerPeriod);
+
+        for (let i = 0; i < totalPeriods; i++) {
+            if (i < rentFree) {
+                flows.push(0);
+                continue;
+            }
+            const periodStartIso = periodStartDates
+                ? periodStartDates[i]
+                : formatIsoDateUTC(addMonthsSafe(baseStartDate, mppInt * i));
+
+            let matchedSlab = normalizedSlabs.find(
+                s => periodStartIso >= s.fromDate && (!s.toDate || periodStartIso <= s.toDate)
+            );
+            if (!matchedSlab) {
+                matchedSlab = periodStartIso < normalizedSlabs[0].fromDate
+                    ? normalizedSlabs[0]
+                    : normalizedSlabs[normalizedSlabs.length - 1];
+            }
+
+            let periodRent = new Decimal(matchedSlab.amount);
+
+            if (useProRata && dateInfo && !periodRent.isZero()) {
+                if (i === 0 && dateInfo.firstPeriodFraction < 1) {
+                    periodRent = periodRent.times(dateInfo.firstPeriodFraction);
+                } else if (i === basePeriods - 1 && dateInfo.lastPeriodFraction < 1) {
+                    periodRent = periodRent.times(dateInfo.lastPeriodFraction);
+                }
+            }
+
+            if (periodRent.greaterThan(0)) {
+                periodRent = Decimal.max(0, periodRent.minus(nonLeaseDed)).times(gstMultiplier);
+            }
+            flows.push(periodRent.toDecimalPlaces(4).toNumber());
         }
-        const escalationSteps = Math.floor(i / escFreqPeriods);
-        let periodRent = new Decimal(opts.basePayment);
-        if (escRate !== 0 && escalationSteps > 0) {
-            periodRent = periodRent.times(new Decimal(1).plus(escRate).pow(escalationSteps));
+    } else {
+        const escRate = (opts.escalationRate || 0) / 100;
+        const escFixed = opts.escalationFixedAmount || 0;
+        const escFreqPeriods = Math.max(1, Math.round((opts.escalationFrequencyMonths || 12) / monthsPerPeriod));
+
+        for (let i = 0; i < totalPeriods; i++) {
+            if (i < rentFree) {
+                flows.push(0);
+                continue;
+            }
+            const escalationSteps = Math.floor(i / escFreqPeriods);
+            let periodRent = new Decimal(opts.basePayment);
+            if (escRate !== 0 && escalationSteps > 0) {
+                periodRent = periodRent.times(new Decimal(1).plus(escRate).pow(escalationSteps));
+            }
+            if (escFixed !== 0 && escalationSteps > 0) {
+                periodRent = periodRent.plus(new Decimal(escFixed).times(escalationSteps));
+            }
+
+            if (useProRata && dateInfo && !periodRent.isZero()) {
+                if (i === 0 && dateInfo.firstPeriodFraction < 1) {
+                    periodRent = periodRent.times(dateInfo.firstPeriodFraction);
+                } else if (i === basePeriods - 1 && dateInfo.lastPeriodFraction < 1) {
+                    periodRent = periodRent.times(dateInfo.lastPeriodFraction);
+                }
+            }
+
+            // Subtract separated non-lease component (cannot go below 0)
+            periodRent = Decimal.max(0, periodRent.minus(nonLeaseDed));
+            // Apply non-recoverable GST if applicable
+            periodRent = periodRent.times(gstMultiplier);
+            flows.push(periodRent.toDecimalPlaces(4).toNumber());
         }
-        if (escFixed !== 0 && escalationSteps > 0) {
-            periodRent = periodRent.plus(new Decimal(escFixed).times(escalationSteps));
+    }
+
+    // Advance rent adjusted in final K periods (cash outflow becomes 0; amount returned to capitalize as prepaid ROU)
+    let advanceAdjustedAmount = 0;
+    if (opts.advanceAdjustedPeriods && opts.advanceAdjustedPeriods > 0 && flows.length > 0) {
+        const count = Math.min(flows.length, Math.max(0, opts.advanceAdjustedPeriods));
+        let adjTotal = new Decimal(0);
+        for (let i = flows.length - count; i < flows.length; i++) {
+            adjTotal = adjTotal.plus(flows[i]);
+            flows[i] = 0;
         }
-        // Subtract separated non-lease component (cannot go below 0)
-        periodRent = Decimal.max(0, periodRent.minus(nonLeaseDed));
-        // Apply non-recoverable GST if applicable
-        periodRent = periodRent.times(gstMultiplier);
-        flows.push(periodRent.toDecimalPlaces(4).toNumber());
+        advanceAdjustedAmount = adjTotal.toDecimalPlaces(4).toNumber();
     }
 
     // Add terminal Ind AS 116.27(c)-(e) components to final period
@@ -274,7 +555,22 @@ export function buildLeaseCashFlows(opts: CashFlowBuilderOptions): number[] {
         }
     }
 
-    return flows;
+    return {
+        flows,
+        periodStartDates,
+        advanceAdjustedAmount,
+        effectiveTermMonths,
+    };
+}
+
+/**
+ * Generates the exact per-period lease payment cash flow array under Ind AS 116.27,
+ * handling rent-free periods, escalations, date-wise rent slabs, broken periods,
+ * non-lease component separation, blocked GST/VAT, advance adjustments, purchase options,
+ * RVG, and reasonably certain extensions.
+ */
+export function buildLeaseCashFlows(opts: CashFlowBuilderOptions): number[] {
+    return buildLeaseCashFlowsDetailed(opts).flows;
 }
 
 // ─── Schedule Serialization ──────────────────────────────────────────────────
@@ -335,6 +631,11 @@ export interface ParsedLeaseInput {
     monthlyPayment: number;
     discountRate: number;
     commencementDate: string;
+    endDate?: string;
+    possessionDate?: string;
+    rentSlabs?: RentSlabInput[];
+    advanceAdjustedPeriods: number;
+    proRataBrokenPeriods: boolean;
     initialDirectCosts: number;
     prepaidLeasePayments: number;
     leaseIncentives: number;
@@ -378,10 +679,8 @@ export interface ParsedLeaseInput {
 
 export function parseLeaseInput(body: any, index?: number): ParsedLeaseInput {
     const title = body.title || (index != null ? `Lease ${index + 1}` : 'Untitled Lease');
-    const termMonths = Number(body.leaseTermMonths ?? body.termMonths) || 36;
     const monthlyPayment = Number(body.monthlyPayment) || 0;
     const discountRate = body.initialDiscountRate != null ? Number(body.initialDiscountRate) : (body.discountRate != null ? Number(body.discountRate) : 5.0);
-    const commencementDate = (body.commencementDate || new Date().toISOString()).split('T')[0];
 
     const initialDirectCosts = Number(body.initialDirectCosts) || 0;
     const prepaidLeasePayments = Number(body.prepaidLeasePayments) || 0;
@@ -395,6 +694,54 @@ export function parseLeaseInput(body: any, index?: number): ParsedLeaseInput {
 
     const paymentFrequency = body.paymentFrequency || 'MONTHLY';
     const periodsPerYear = FREQ_MAP[paymentFrequency] || 12;
+    const rawCommencement = body.commencementDate ? normalizeDateToIso(body.commencementDate) : formatIsoDateUTC(new Date());
+    const rawEndDate = body.endDate ? normalizeDateToIso(body.endDate) : undefined;
+    const rawPossessionDate = body.possessionDate ? normalizeDateToIso(body.possessionDate) : undefined;
+
+    let rentSlabs: RentSlabInput[] | undefined = Array.isArray(body.rentSlabs) && body.rentSlabs.length > 0
+        ? body.rentSlabs.map((s: any) => ({
+            fromDate: normalizeDateToIso(s.fromDate),
+            toDate: s.toDate ? normalizeDateToIso(s.toDate) : undefined,
+            amount: Number(s.amount) || 0,
+            label: s.label ? String(s.label) : undefined,
+        }))
+        : undefined;
+
+    let commencementDate = rawCommencement;
+    let rentFreePeriods = Number(body.rentFreePeriods) || 0;
+
+    // Ind AS 116.B43: If possession/fit-out started before rent commencement, ROU depreciation starts on possessionDate
+    if (rawPossessionDate && parseIsoDateUTC(rawPossessionDate) < parseIsoDateUTC(rawCommencement)) {
+        const possDateObj = parseIsoDateUTC(rawPossessionDate);
+        const commDateObj = parseIsoDateUTC(rawCommencement);
+        const dayBeforeComm = new Date(Date.UTC(commDateObj.getUTCFullYear(), commDateObj.getUTCMonth(), commDateObj.getUTCDate() - 1));
+        if (rentSlabs && rentSlabs.length > 0) {
+            const firstFrom = rentSlabs.map(s => s.fromDate).sort()[0];
+            if (rawPossessionDate < firstFrom) {
+                rentSlabs = [
+                    {
+                        fromDate: rawPossessionDate,
+                        toDate: formatIsoDateUTC(dayBeforeComm),
+                        amount: 0,
+                        label: 'Fit-out / Rent-Free Possession',
+                    },
+                    ...rentSlabs,
+                ];
+            }
+        } else {
+            const fitOutPeriods = computeElapsedPeriods(possDateObj, commDateObj, periodsPerYear);
+            if (fitOutPeriods > 0) {
+                rentFreePeriods += fitOutPeriods;
+            }
+        }
+        commencementDate = rawPossessionDate;
+    }
+
+    let termMonths = Number(body.leaseTermMonths ?? body.termMonths) || 36;
+    if (rawEndDate && parseIsoDateUTC(rawEndDate) >= parseIsoDateUTC(commencementDate)) {
+        termMonths = computeLeaseTermFromDates(commencementDate, rawEndDate, periodsPerYear).termMonths;
+    }
+
     const paymentTiming = body.paymentTiming || 'END';
     const paymentDayOfMonth = body.paymentDayOfMonth != null ? Number(body.paymentDayOfMonth) : undefined;
     const ibrType = body.ibrType || 'ANNUALISED';
@@ -406,6 +753,11 @@ export function parseLeaseInput(body: any, index?: number): ParsedLeaseInput {
         monthlyPayment,
         discountRate,
         commencementDate,
+        endDate: rawEndDate,
+        possessionDate: rawPossessionDate,
+        rentSlabs,
+        advanceAdjustedPeriods: Number(body.advanceAdjustedPeriods) || 0,
+        proRataBrokenPeriods: body.proRataBrokenPeriods !== false,
         initialDirectCosts,
         prepaidLeasePayments,
         leaseIncentives,
@@ -424,7 +776,7 @@ export function parseLeaseInput(body: any, index?: number): ParsedLeaseInput {
         functionalCurrency: body.functionalCurrency || 'INR',
         spotFxRate: Number(body.spotFxRate) || 1.0,
         cashFlows: Array.isArray(body.cashFlows) ? body.cashFlows.map(Number) : undefined,
-        rentFreePeriods: Number(body.rentFreePeriods) || 0,
+        rentFreePeriods,
         escalationRate: Number(body.escalationRate) || 0,
         escalationFrequencyMonths: Number(body.escalationFrequencyMonths) || 12,
         escalationFixedAmount: Number(body.escalationFixedAmount) || 0,

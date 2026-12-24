@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
+import '../../../../core/utils/formatters.dart';
 import '../../../../core/providers/notifications_provider.dart';
 import '../../../../core/providers/user_provider.dart';
 import '../../../../core/storage/web_storage.dart';
@@ -38,10 +39,10 @@ class _BulkMigrationPanelState extends ConsumerState<BulkMigrationPanel> {
     super.initState();
     final fy = ref.read(userProfileProvider).financialYearStart;
     final defaultDate = fy.startsWith('January')
-        ? '2026-01-01'
+        ? '01-01-2026'
         : fy.startsWith('July')
-        ? '2026-07-01'
-        : '2026-04-01';
+        ? '01-07-2026'
+        : '01-04-2026';
     _cutoverDateCtrl = TextEditingController(text: defaultDate);
   }
 
@@ -84,7 +85,7 @@ class _BulkMigrationPanelState extends ConsumerState<BulkMigrationPanel> {
     setState(() {
       _imported = false;
       _reconciledData = null;
-      _cutoverDateCtrl.text = '2026-04-01';
+      _cutoverDateCtrl.text = '01-04-2026';
       _stagedLeases = [
         {
           'title': 'Mumbai BKC Corporate HQ',
@@ -355,7 +356,7 @@ class _BulkMigrationPanelState extends ConsumerState<BulkMigrationPanel> {
                           onChanged: (v) => setDialogState(() => currency = v ?? 'INR'),
                         ),
                       ),
-                      _dlgField('Original Start (YYYY-MM-DD)', origStartCtrl, width: 180),
+                      _dlgField('Original Start (DD-MM-YYYY)', origStartCtrl, width: 195),
                       _dlgField('Original Term (Mos)', origTermCtrl, width: 140),
                       _dlgField('Remaining Months *', remTermCtrl, width: 150),
                       _dlgField('Periodic Rent *', rentCtrl, width: 150),
@@ -433,7 +434,9 @@ class _BulkMigrationPanelState extends ConsumerState<BulkMigrationPanel> {
                   'scope': scope,
                   'currency': currency,
                   if (origStartCtrl.text.trim().isNotEmpty)
-                    'originalStartDate': origStartCtrl.text.trim(),
+                    'originalStartDate': normalizeToIsoDateOrEmpty(origStartCtrl.text.trim()).isNotEmpty
+                ? normalizeToIsoDateOrEmpty(origStartCtrl.text.trim())
+                : origStartCtrl.text.trim(),
                   if (int.tryParse(origTermCtrl.text.trim()) != null)
                     'originalTermMonths': int.parse(origTermCtrl.text.trim()),
                   'remainingTermMonths':
@@ -522,7 +525,9 @@ class _BulkMigrationPanelState extends ConsumerState<BulkMigrationPanel> {
         uri,
         headers: headers,
         body: jsonEncode({
-          'cutoverDate': _cutoverDateCtrl.text.trim(),
+          'cutoverDate': normalizeToIsoDateOrEmpty(_cutoverDateCtrl.text.trim()).isNotEmpty
+              ? normalizeToIsoDateOrEmpty(_cutoverDateCtrl.text.trim())
+              : _cutoverDateCtrl.text.trim(),
           if (targetLiab != null && targetLiab > 0)
             'targetTotalLiability': targetLiab,
           if (targetRou != null && targetRou > 0) 'targetTotalRou': targetRou,
@@ -600,7 +605,7 @@ class _BulkMigrationPanelState extends ConsumerState<BulkMigrationPanel> {
   void _importAllToPortfolio() {
     if (_reconciledData == null) return;
     final rawLeases = (_reconciledData!['leases'] as List?) ?? const [];
-    final cutoverDate = DateTime.tryParse(_cutoverDateCtrl.text.trim());
+    final cutoverDate = parseFlexibleDate(_cutoverDateCtrl.text.trim());
     final models = rawLeases.map((raw) {
       final l = Map<String, dynamic>.from(raw as Map);
       final sched = ((l['prospectiveSchedule'] as List?) ?? const [])
@@ -1030,8 +1035,8 @@ class _BulkMigrationPanelState extends ConsumerState<BulkMigrationPanel> {
                   TextField(
                     controller: _cutoverDateCtrl,
                     decoration: const InputDecoration(
-                      labelText: 'Cutover Date (YYYY-MM-DD)',
-                      helperText: 'e.g. 2026-04-01 (day after BS date)',
+                      labelText: 'Cutover Date (DD-MM-YYYY)',
+                      helperText: 'e.g. 01-04-2026 (day after BS date)',
                       border: OutlineInputBorder(),
                       isDense: true,
                     ),

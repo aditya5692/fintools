@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import '../../../main.dart';
 import '../../../core/config/api_config.dart';
 import '../../../core/storage/web_storage.dart';
+import '../../../core/utils/formatters.dart';
 
 class LeaseFormData {
   final String title;
@@ -15,6 +16,11 @@ class LeaseFormData {
   final double monthlyPayment;
   final double initialDiscountRate;
   final DateTime? commencementDate;
+  final DateTime? endDate;
+  final DateTime? possessionDate;
+  final List<Map<String, dynamic>>? rentSlabs;
+  final int advanceAdjustedPeriods;
+  final bool proRataBrokenPeriods;
   final double initialDirectCosts;
   final double prepaidLeasePayments;
   final double leaseIncentives;
@@ -55,6 +61,11 @@ class LeaseFormData {
     required this.monthlyPayment,
     required this.initialDiscountRate,
     this.commencementDate,
+    this.endDate,
+    this.possessionDate,
+    this.rentSlabs,
+    this.advanceAdjustedPeriods = 0,
+    this.proRataBrokenPeriods = true,
     this.initialDirectCosts = 0,
     this.prepaidLeasePayments = 0,
     this.leaseIncentives = 0,
@@ -96,7 +107,16 @@ class LeaseFormData {
     'leaseTermMonths': leaseTermMonths,
     'monthlyPayment': monthlyPayment,
     if (commencementDate != null)
-      'commencementDate': commencementDate!.toIso8601String().split('T')[0],
+      'commencementDate': toIsoDateString(commencementDate!),
+    if (endDate != null)
+      'endDate': toIsoDateString(endDate!),
+    if (possessionDate != null)
+      'possessionDate': toIsoDateString(possessionDate!),
+    if (rentSlabs != null && rentSlabs!.isNotEmpty)
+      'rentSlabs': rentSlabs,
+    if (advanceAdjustedPeriods > 0)
+      'advanceAdjustedPeriods': advanceAdjustedPeriods,
+    'proRataBrokenPeriods': proRataBrokenPeriods,
     'initialDirectCosts': initialDirectCosts,
     'prepaidLeasePayments': prepaidLeasePayments,
     'leaseIncentives': leaseIncentives,

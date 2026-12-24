@@ -22,6 +22,7 @@ import {
     FREQ_MAP,
     parseLeaseInput,
     buildLeaseCashFlows,
+    buildLeaseCashFlowsDetailed,
     computeTotalPeriods,
     addMonthsSafe,
     parseIsoDateUTC,
@@ -126,10 +127,15 @@ export function buildServer() {
             applyShortTermExemption, applyLowValueExemption, underlyingAssetNewValue,
         } = parsed;
 
-        const cashFlows = buildLeaseCashFlows({
+        const cfDetail = buildLeaseCashFlowsDetailed({
             termMonths,
             basePayment: monthlyPayment,
             periodsPerYear,
+            commencementDate,
+            endDate: parsed.endDate,
+            rentSlabs: parsed.rentSlabs,
+            advanceAdjustedPeriods: parsed.advanceAdjustedPeriods,
+            proRataBrokenPeriods: parsed.proRataBrokenPeriods,
             explicitCashFlows: parsed.cashFlows,
             rentFreePeriods: parsed.rentFreePeriods,
             escalationRate: parsed.escalationRate,
@@ -146,8 +152,10 @@ export function buildServer() {
             extensionMonths,
             extensionReasonablyCertain,
         });
+        const cashFlows = cfDetail.flows;
+        const effectivePrepaid = prepaidLeasePayments > 0 ? prepaidLeasePayments : cfDetail.advanceAdjustedAmount;
 
-        const effectiveTermMonths = termMonths + (extensionReasonablyCertain ? extensionMonths : 0);
+        const effectiveTermMonths = cfDetail.effectiveTermMonths;
 
         const initial = calculateInitialMeasurement({
             cashFlows,
@@ -159,7 +167,7 @@ export function buildServer() {
             paymentDayOfMonth,
             ibrType,
             initialDirectCosts,
-            prepaidLeasePayments,
+            prepaidLeasePayments: effectivePrepaid,
             leaseIncentives,
             restorationFutureCost: restorationCosts,
             restorationDiscountRate,
@@ -190,6 +198,7 @@ export function buildServer() {
                 usefulLifePeriods,
                 commencementPaymentExcludedFromLiability: paymentTiming === 'BEGINNING',
                 isExempt: initial.isExempt,
+                periodStartDates: cfDetail.periodStartDates,
             }
         );
 
@@ -255,6 +264,8 @@ export function buildServer() {
                     effectiveTermMonths,
                     totalPeriods: cashFlows.length,
                     commencementDatePayment: initial.commencementDatePayment.toNumber(),
+                    advanceAdjustedAmount: cfDetail.advanceAdjustedAmount,
+                    endDate: parsed.endDate,
                     initialLiability: initial.initialLiability.toNumber(),
                     initialROU: initial.initialRou.toNumber(),
                     securityDepositPV: initial.securityDepositPV.toNumber(),
@@ -298,15 +309,22 @@ export function buildServer() {
             paymentFrequency, periodsPerYear, paymentTiming, paymentDayOfMonth, ibrType,
         } = parsed;
 
-        const cashFlows = buildLeaseCashFlows({
+        const cfDetail = buildLeaseCashFlowsDetailed({
             termMonths,
             basePayment: monthlyPayment,
             periodsPerYear,
+            commencementDate,
+            endDate: parsed.endDate,
+            rentSlabs: parsed.rentSlabs,
+            advanceAdjustedPeriods: parsed.advanceAdjustedPeriods,
+            proRataBrokenPeriods: parsed.proRataBrokenPeriods,
             explicitCashFlows: parsed.cashFlows,
             rentFreePeriods: parsed.rentFreePeriods,
             escalationRate: parsed.escalationRate,
             escalationFrequencyMonths: parsed.escalationFrequencyMonths,
         });
+        const cashFlows = cfDetail.flows;
+        const effectivePrepaid = prepaidLeasePayments > 0 ? prepaidLeasePayments : cfDetail.advanceAdjustedAmount;
 
         let schedule = body.schedule || [];
         let initialLiabilityVal = Number(body.initialLiability) || 0;
@@ -316,7 +334,7 @@ export function buildServer() {
         if (!schedule.length) {
             const init = calculateInitialMeasurement({
                 cashFlows,
-                effectiveTermMonths: termMonths,
+                effectiveTermMonths: cfDetail.effectiveTermMonths,
                 annualDiscountRate: discountRate,
                 periodsPerYear,
                 commencementDate,
@@ -324,7 +342,7 @@ export function buildServer() {
                 paymentDayOfMonth,
                 ibrType,
                 initialDirectCosts,
-                prepaidLeasePayments,
+                prepaidLeasePayments: effectivePrepaid,
                 leaseIncentives,
                 restorationFutureCost: restorationCosts,
                 securityDepositNominal: securityDeposit,
@@ -335,7 +353,11 @@ export function buildServer() {
             schedule = generateAmortizationSchedule(
                 init.initialLiability, init.initialRou, cashFlows, discountRate,
                 periodsPerYear, commencementDate, paymentTiming, ibrType,
-                { paymentDayOfMonth, commencementPaymentExcludedFromLiability: paymentTiming === 'BEGINNING' }
+                {
+                    paymentDayOfMonth,
+                    commencementPaymentExcludedFromLiability: paymentTiming === 'BEGINNING',
+                    periodStartDates: cfDetail.periodStartDates,
+                }
             ).map(serializeScheduleRow);
         }
 
@@ -392,10 +414,15 @@ export function buildServer() {
                     extensionMonths, extensionReasonablyCertain,
                 } = parsed;
 
-                const cashFlows = buildLeaseCashFlows({
+                const cfDetail = buildLeaseCashFlowsDetailed({
                     termMonths,
                     basePayment: monthlyPayment,
                     periodsPerYear,
+                    commencementDate,
+                    endDate: parsed.endDate,
+                    rentSlabs: parsed.rentSlabs,
+                    advanceAdjustedPeriods: parsed.advanceAdjustedPeriods,
+                    proRataBrokenPeriods: parsed.proRataBrokenPeriods,
                     explicitCashFlows: parsed.cashFlows,
                     rentFreePeriods: parsed.rentFreePeriods,
                     escalationRate: parsed.escalationRate,
@@ -403,8 +430,10 @@ export function buildServer() {
                     extensionMonths,
                     extensionReasonablyCertain,
                 });
+                const cashFlows = cfDetail.flows;
+                const effectivePrepaid = prepaidLeasePayments > 0 ? prepaidLeasePayments : cfDetail.advanceAdjustedAmount;
 
-                const effectiveTermMonths = termMonths + (extensionReasonablyCertain ? extensionMonths : 0);
+                const effectiveTermMonths = cfDetail.effectiveTermMonths;
                 const init = calculateInitialMeasurement({
                     cashFlows,
                     effectiveTermMonths,
@@ -415,7 +444,7 @@ export function buildServer() {
                     paymentDayOfMonth,
                     ibrType,
                     initialDirectCosts,
-                    prepaidLeasePayments,
+                    prepaidLeasePayments: effectivePrepaid,
                     leaseIncentives,
                     restorationFutureCost: restorationCosts,
                     restorationDiscountRate,
@@ -428,7 +457,12 @@ export function buildServer() {
                 const rawSchedule = generateAmortizationSchedule(
                     init.initialLiability, init.initialRou, cashFlows, discountRate,
                     periodsPerYear, commencementDate, paymentTiming, ibrType,
-                    { paymentDayOfMonth, commencementPaymentExcludedFromLiability: paymentTiming === 'BEGINNING', isExempt: init.isExempt }
+                    {
+                        paymentDayOfMonth,
+                        commencementPaymentExcludedFromLiability: paymentTiming === 'BEGINNING',
+                        isExempt: init.isExempt,
+                        periodStartDates: cfDetail.periodStartDates,
+                    }
                 );
                 let schedule = rawSchedule.map(serializeScheduleRow);
                 let modificationHistory: any = null;

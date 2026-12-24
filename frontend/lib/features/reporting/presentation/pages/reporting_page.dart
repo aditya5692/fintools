@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
+import '../../../../core/utils/formatters.dart';
 import '../../../../core/widgets/responsive_widgets.dart';
 import '../../../../core/providers/notifications_provider.dart';
 import '../../../audit/data/audit_service.dart';
@@ -19,7 +20,7 @@ class ReportingPage extends ConsumerStatefulWidget {
 class _ReportingPageState extends ConsumerState<ReportingPage> {
   final _periodStartCtrl = TextEditingController(text: '');
   final _dateCtrl = TextEditingController(
-    text: DateTime.now().toIso8601String().split('T')[0],
+    text: formatDateDdMmYyyy(DateTime.now()),
   );
   final _taxRateCtrl = TextEditingController(text: '25.0');
   final Map<String, bool> _selectedLeases = {};
@@ -30,7 +31,8 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
   String? _lockedUntilDate;
 
   Future<void> _lockReportingPeriod() async {
-    final cutoff = _dateCtrl.text.trim();
+    final cutoffDisplay = _dateCtrl.text.trim();
+    final cutoff = normalizeToIsoDateOrEmpty(cutoffDisplay);
     if (cutoff.isEmpty) return;
     try {
       await LeaseApiService.createPeriodLock(
@@ -104,13 +106,14 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
 
       final uri = Uri.parse('${LeaseApiService.baseUrl}/reporting');
       final headers = await LeaseApiService.authHeaders();
+      final repIso = normalizeToIsoDateOrEmpty(_dateCtrl.text.trim());
+      final startIso = normalizeToIsoDateOrEmpty(_periodStartCtrl.text.trim());
       final response = await http.post(
         uri,
         headers: headers,
         body: jsonEncode({
-          'reportingDate': _dateCtrl.text.trim(),
-          if (_periodStartCtrl.text.trim().isNotEmpty)
-            'periodStartDate': _periodStartCtrl.text.trim(),
+          'reportingDate': repIso.isNotEmpty ? repIso : _dateCtrl.text.trim(),
+          if (startIso.isNotEmpty) 'periodStartDate': startIso,
           'taxRate': double.tryParse(_taxRateCtrl.text.trim()) ?? 25.0,
           'leases': selected.map((c) => c.toApiMap()).toList(),
         }),
@@ -159,8 +162,9 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
           .where((c) => _selectedLeases[c.id] == true)
           .toList();
       if (selected.isEmpty) throw Exception('Select at least one lease');
+      final repIso = normalizeToIsoDateOrEmpty(_dateCtrl.text.trim());
       await LeaseApiService.exportPortfolio(
-        _dateCtrl.text.trim(),
+        repIso.isNotEmpty ? repIso : _dateCtrl.text.trim(),
         selected.map((c) => c.toApiMap()).toList(),
       );
       ref
@@ -292,15 +296,29 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         SizedBox(
-          width: 185,
+          width: 210,
           child: TextFormField(
             controller: _periodStartCtrl,
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               labelText: 'Period Start (Optional)',
-              hintText: 'YYYY-MM-DD',
-              border: OutlineInputBorder(),
-              prefixIcon: Icon(Icons.date_range, size: 18),
-              contentPadding: EdgeInsets.symmetric(
+              hintText: 'DD-MM-YYYY',
+              border: const OutlineInputBorder(),
+              prefixIcon: const Icon(Icons.date_range, size: 18),
+              suffixIcon: IconButton(
+                tooltip: 'Pick date',
+                icon: const Icon(Icons.calendar_today, size: 16),
+                onPressed: () async {
+                  final init = parseFlexibleDate(_periodStartCtrl.text) ?? DateTime.now();
+                  final d = await showDatePicker(
+                    context: context,
+                    initialDate: init,
+                    firstDate: DateTime(2000),
+                    lastDate: DateTime(2050),
+                  );
+                  if (d != null) setState(() => _periodStartCtrl.text = formatDateDdMmYyyy(d));
+                },
+              ),
+              contentPadding: const EdgeInsets.symmetric(
                 horizontal: 12,
                 vertical: 12,
               ),
@@ -308,14 +326,29 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
           ),
         ),
         SizedBox(
-          width: 185,
+          width: 210,
           child: TextFormField(
             controller: _dateCtrl,
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               labelText: 'Reporting Date',
-              border: OutlineInputBorder(),
-              prefixIcon: Icon(Icons.calendar_today, size: 18),
-              contentPadding: EdgeInsets.symmetric(
+              hintText: 'DD-MM-YYYY',
+              border: const OutlineInputBorder(),
+              prefixIcon: const Icon(Icons.calendar_today, size: 18),
+              suffixIcon: IconButton(
+                tooltip: 'Pick date',
+                icon: const Icon(Icons.edit_calendar, size: 16),
+                onPressed: () async {
+                  final init = parseFlexibleDate(_dateCtrl.text) ?? DateTime.now();
+                  final d = await showDatePicker(
+                    context: context,
+                    initialDate: init,
+                    firstDate: DateTime(2000),
+                    lastDate: DateTime(2050),
+                  );
+                  if (d != null) setState(() => _dateCtrl.text = formatDateDdMmYyyy(d));
+                },
+              ),
+              contentPadding: const EdgeInsets.symmetric(
                 horizontal: 12,
                 vertical: 12,
               ),

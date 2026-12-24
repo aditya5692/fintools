@@ -1,3 +1,32 @@
+/// Date-wise rent slab (supports multi-step escalations, rounded deed amounts, and rent-free holidays).
+class RentSlabModel {
+  final String fromDate; // Stored as ISO 'YYYY-MM-DD'
+  final String? toDate;  // Inclusive ISO 'YYYY-MM-DD'
+  final double amount;   // Periodic rent (0 = rent-free holiday)
+  final String label;
+
+  const RentSlabModel({
+    required this.fromDate,
+    this.toDate,
+    required this.amount,
+    this.label = '',
+  });
+
+  Map<String, dynamic> toJson() => {
+    'fromDate': fromDate,
+    if (toDate != null && toDate!.isNotEmpty) 'toDate': toDate,
+    'amount': amount,
+    if (label.isNotEmpty) 'label': label,
+  };
+
+  factory RentSlabModel.fromJson(Map<String, dynamic> j) => RentSlabModel(
+    fromDate: j['fromDate']?.toString() ?? '',
+    toDate: j['toDate']?.toString(),
+    amount: ((j['amount'] as num?) ?? 0).toDouble(),
+    label: j['label']?.toString() ?? '',
+  );
+}
+
 /// Full Ind AS 116 / IFRS 16 Lease Contract Model.
 /// Preserves immutable Day-1 recognition figures (`initialLiability`, `initialROU`),
 /// supports escalations, exemptions, Ind AS 109 deposits, Ind AS 37 restoration,
@@ -13,6 +42,10 @@ class LeaseContractModel {
   final double initialROU;
   final DateTime? commencementDate;
   final DateTime? endDate;
+  final DateTime? possessionDate;
+  final String rentScheduleMode; // FIXED, PERCENT_ESCALATION, CUSTOM_SLABS
+  final List<RentSlabModel> rentSlabs;
+  final int advanceAdjustedPeriods;
 
   // Extended Ind AS 116 / IFRS 16 fields
   final String scope; // PROPERTY, VEHICLE, EQUIPMENT, OTHER
@@ -88,6 +121,10 @@ class LeaseContractModel {
     required this.initialROU,
     this.commencementDate,
     this.endDate,
+    this.possessionDate,
+    this.rentScheduleMode = 'FIXED',
+    this.rentSlabs = const [],
+    this.advanceAdjustedPeriods = 0,
     this.scope = 'PROPERTY',
     this.paymentFrequency = 'MONTHLY',
     this.securityDeposit = 0,
@@ -162,6 +199,10 @@ class LeaseContractModel {
     double? initialROU,
     DateTime? commencementDate,
     DateTime? endDate,
+    DateTime? possessionDate,
+    String? rentScheduleMode,
+    List<RentSlabModel>? rentSlabs,
+    int? advanceAdjustedPeriods,
     String? scope,
     String? paymentFrequency,
     double? securityDeposit,
@@ -221,6 +262,11 @@ class LeaseContractModel {
       initialROU: initialROU ?? this.initialROU,
       commencementDate: commencementDate ?? this.commencementDate,
       endDate: endDate ?? this.endDate,
+      possessionDate: possessionDate ?? this.possessionDate,
+      rentScheduleMode: rentScheduleMode ?? this.rentScheduleMode,
+      rentSlabs: rentSlabs ?? this.rentSlabs,
+      advanceAdjustedPeriods:
+          advanceAdjustedPeriods ?? this.advanceAdjustedPeriods,
       scope: scope ?? this.scope,
       paymentFrequency: paymentFrequency ?? this.paymentFrequency,
       securityDeposit: securityDeposit ?? this.securityDeposit,
@@ -295,6 +341,13 @@ class LeaseContractModel {
     'initialLiability': initialLiability,
     'initialROU': initialROU,
     'commencementDate': commencementDate?.toIso8601String(),
+    if (endDate != null) 'endDate': endDate!.toIso8601String(),
+    if (possessionDate != null)
+      'possessionDate': possessionDate!.toIso8601String(),
+    if (rentSlabs.isNotEmpty)
+      'rentSlabs': rentSlabs.map((s) => s.toJson()).toList(),
+    if (advanceAdjustedPeriods > 0)
+      'advanceAdjustedPeriods': advanceAdjustedPeriods,
     'paymentFrequency': paymentFrequency,
     'paymentTiming': paymentTiming,
     'ibrType': ibrType,
@@ -314,6 +367,10 @@ class LeaseContractModel {
     ...toApiMap(),
     'contractReference': contractReference,
     'endDate': endDate?.toIso8601String(),
+    'possessionDate': possessionDate?.toIso8601String(),
+    'rentScheduleMode': rentScheduleMode,
+    'rentSlabs': rentSlabs.map((s) => s.toJson()).toList(),
+    'advanceAdjustedPeriods': advanceAdjustedPeriods,
     'securityDepositRate': securityDepositRate,
     'extensionMonths': extensionMonths,
     'extensionReasonablyCertain': extensionReasonablyCertain,
@@ -365,6 +422,21 @@ class LeaseContractModel {
       endDate: j['endDate'] != null
           ? DateTime.tryParse(j['endDate'].toString())
           : null,
+      possessionDate: j['possessionDate'] != null
+          ? DateTime.tryParse(j['possessionDate'].toString())
+          : null,
+      rentScheduleMode: j['rentScheduleMode']?.toString() ?? 'FIXED',
+      rentSlabs: j['rentSlabs'] is List
+          ? (j['rentSlabs'] as List)
+                .map(
+                  (e) => RentSlabModel.fromJson(
+                    Map<String, dynamic>.from(e as Map),
+                  ),
+                )
+                .toList()
+          : const [],
+      advanceAdjustedPeriods:
+          ((j['advanceAdjustedPeriods'] as num?) ?? 0).toInt(),
       scope: j['scope']?.toString() ?? 'PROPERTY',
       paymentFrequency: j['paymentFrequency']?.toString() ?? 'MONTHLY',
       securityDeposit: ((j['securityDeposit'] as num?) ?? 0).toDouble(),

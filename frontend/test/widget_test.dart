@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:lease_saas_frontend/main.dart';
 import 'package:lease_saas_frontend/core/providers/user_provider.dart';
 import 'package:lease_saas_frontend/core/providers/live_notifications_provider.dart';
+import 'package:lease_saas_frontend/core/utils/formatters.dart';
 import 'package:lease_saas_frontend/features/audit/data/audit_service.dart';
 import 'package:lease_saas_frontend/features/lease_contracts/data/lease_contract_model.dart';
 import 'package:lease_saas_frontend/features/lease_contracts/providers/lease_contracts_provider.dart';
@@ -336,5 +337,27 @@ void main() {
     expect(logs.any((l) => l.action == 'Lease Created' && l.details.contains('Hyderabad R&D Lab')), true);
     expect(logs.any((l) => l.action == 'ICFR Approved' && l.details.contains('Hyderabad R&D Lab')), true);
     expect(logs.any((l) => l.action == 'Lease Deleted' && l.details.contains('Hyderabad R&D Lab')), true);
+  });
+
+  test('Indian DD-MM-YYYY date helpers, tenure computation, and comma-safe INR parsing', () {
+    final start = parseFlexibleDate('01-04-2019')!;
+    final end = parseFlexibleDate('31-12-2027')!;
+    expect(formatDateDdMmYyyy(start), '01-04-2019');
+    expect(formatDateDdMmYyyy(end), '31-12-2027');
+    expect(formatDateStrDdMmYyyy('2019-04-01'), '01-04-2019');
+    expect(formatDateStrDdMmYyyy('2027-12-01T00:00:00.000Z'), '01-12-2027');
+    expect(toIsoDateString(start), '2019-04-01');
+    expect(normalizeToIsoDateOrEmpty('01-11-2021'), '2021-11-01');
+
+    final tenure = computeTenureSummary(start, end);
+    expect(tenure.months, 105);
+    expect(tenure.extraDays, 0);
+    expect(tenure.label, '105 months (8 yrs 9 mos)');
+    expect(formatDateDdMmYyyy(computeInclusiveEndDate(start, 105)), '31-12-2027');
+
+    expect(tryParseInr('1,39,475'), 139475);
+    expect(tryParseInr('₹2,12,124.50'), 212124.5);
+    expect(formatInr(139475), '1,39,475');
+    expect(formatInr(160396), '1,60,396');
   });
 }

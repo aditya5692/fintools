@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
+import '../../../../core/utils/formatters.dart';
 import '../../data/lease_api_service.dart';
 import '../../data/lease_contract_model.dart';
 import '../../providers/lease_contracts_provider.dart';
@@ -167,7 +168,7 @@ class _UnifiedAmendmentScreenState
 
       final newTerm = int.tryParse(_termCtrl.text.trim()) ??
           widget.contract.termMonths;
-      final newRent = double.tryParse(_rentCtrl.text.trim()) ??
+      final newRent = tryParseInr(_rentCtrl.text.trim()) ??
           widget.contract.monthlyPayment;
       final newIbr = double.tryParse(_ibrCtrl.text.trim()) ??
           widget.contract.discountRate;
@@ -276,7 +277,7 @@ class _UnifiedAmendmentScreenState
     if (_pendingModRecord == null || _simulationResult == null) return;
     final newTerm = int.tryParse(_termCtrl.text.trim()) ??
         widget.contract.termMonths;
-    final newRent = double.tryParse(_rentCtrl.text.trim()) ??
+    final newRent = tryParseInr(_rentCtrl.text.trim()) ??
         widget.contract.monthlyPayment;
     final newIbr = _scenario == _ChangeScenario.indexReset
         ? widget.contract.discountRate
@@ -358,7 +359,9 @@ class _UnifiedAmendmentScreenState
                   _snapMetric('Current IBR', '${c.discountRate}%'),
                   _snapMetric(
                     'Started',
-                    c.commencementDate?.toIso8601String().split('T')[0] ?? '—',
+                    c.commencementDate != null
+                        ? formatDateDdMmYyyy(c.commencementDate)
+                        : '—',
                   ),
                 ],
               ),
@@ -461,7 +464,7 @@ class _UnifiedAmendmentScreenState
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '${_effectiveDate.toIso8601String().split('T')[0]}  (Applies from Period #$effPeriod onwards)',
+                                '${formatDateDdMmYyyy(_effectiveDate)}  (Applies from Period #$effPeriod onwards)',
                                 style: const TextStyle(
                                   fontWeight: FontWeight.w600,
                                   fontSize: 14,

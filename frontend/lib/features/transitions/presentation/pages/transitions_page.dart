@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
+import '../../../../core/utils/formatters.dart';
 import '../../../../core/widgets/responsive_widgets.dart';
 import '../../../../core/providers/notifications_provider.dart';
 import '../../../audit/data/audit_service.dart';
@@ -51,8 +52,8 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
       });
     }
   }
-  final _transDateCtrl = TextEditingController(text: '2026-04-01');
-  final _origStartCtrl = TextEditingController(text: '2023-04-01');
+  final _transDateCtrl = TextEditingController(text: '01-04-2026');
+  final _origStartCtrl = TextEditingController(text: '01-04-2023');
   final _rentCtrl = TextEditingController(text: '50000');
   final _ibrCtrl = TextEditingController(text: '5.0');
   final _termCtrl = TextEditingController(text: '36');
@@ -76,27 +77,29 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
       final ibr = double.tryParse(_ibrCtrl.text) ?? 5.0;
       final payments = List<double>.filled(term, rent);
 
+      final transIso = normalizeToIsoDateOrEmpty(_transDateCtrl.text.trim());
+      final origIso = normalizeToIsoDateOrEmpty(_origStartCtrl.text.trim());
       final Map<String, dynamic> payload;
       if (_approach == 'FULL_RETROSPECTIVE') {
         payload = {
           'approach': 'FULL_RETROSPECTIVE',
-          'originalStartDate': _origStartCtrl.text.trim(),
-          'transitionDate': _transDateCtrl.text.trim(),
+          'originalStartDate': origIso.isNotEmpty ? origIso : _origStartCtrl.text.trim(),
+          'transitionDate': transIso.isNotEmpty ? transIso : _transDateCtrl.text.trim(),
           'fullCashFlows': payments,
           'originalIBR': ibr,
         };
       } else if (_approach == 'MODIFIED_RETROSPECTIVE_C8B1') {
         payload = {
           'approach': 'MODIFIED_RETROSPECTIVE_C8B1',
-          'originalStartDate': _origStartCtrl.text.trim(),
-          'transitionDate': _transDateCtrl.text.trim(),
+          'originalStartDate': origIso.isNotEmpty ? origIso : _origStartCtrl.text.trim(),
+          'transitionDate': transIso.isNotEmpty ? transIso : _transDateCtrl.text.trim(),
           'fullCashFlows': payments,
           'ibr': ibr,
         };
       } else if (_approach == 'MID_STREAM_CUTOVER') {
         payload = {
           'approach': 'MID_STREAM_CUTOVER',
-          'transitionDate': _transDateCtrl.text.trim(),
+          'transitionDate': transIso.isNotEmpty ? transIso : _transDateCtrl.text.trim(),
           'carryingLiability': double.tryParse(_carryingLiabCtrl.text) ?? 0,
           'carryingRou': double.tryParse(_carryingRouCtrl.text) ?? 0,
           'remainingPayments': payments,
@@ -105,7 +108,7 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
       } else {
         payload = {
           'approach': _approach,
-          'transitionDate': _transDateCtrl.text.trim(),
+          'transitionDate': transIso.isNotEmpty ? transIso : _transDateCtrl.text.trim(),
           'remainingPayments': payments,
           'ibr': ibr,
           'remainingTerm': term,
@@ -386,13 +389,13 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
             _field('Lease Title (e.g. Mumbai Office)', _titleCtrl),
             _field(
               _approach == 'MID_STREAM_CUTOVER'
-                  ? 'Migration / Cutover Date (YYYY-MM-DD)'
-                  : 'Transition Date (YYYY-MM-DD)',
+                  ? 'Migration / Cutover Date (DD-MM-YYYY)'
+                  : 'Transition Date (DD-MM-YYYY)',
               _transDateCtrl,
             ),
             if (_approach == 'FULL_RETROSPECTIVE' ||
                 _approach == 'MODIFIED_RETROSPECTIVE_C8B1')
-              _field('Original Start Date (YYYY-MM-DD)', _origStartCtrl)
+              _field('Original Start Date (DD-MM-YYYY)', _origStartCtrl)
             else if (_approach == 'MODIFIED_RETROSPECTIVE_C8B2')
               _field('Prepaid / Accrued Rent (± ₹)', _prepaidCtrl, isNumber: true),
             _field('Monthly Rent (₹)', _rentCtrl, isNumber: true),

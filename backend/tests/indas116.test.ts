@@ -800,3 +800,105 @@ test('18. Bulk First-Time Adoption (C8(b)(ii), C8(b)(i), C3): Excel Template, Pr
     assert.equal(res.json().data.summary.recognisedCount, 2);
     await app.close();
 });
+
+test('19. Complex Multi-Slab Advance Lease (01-04-2019 to 31-12-2027), Rent Holidays, Advance Adjustment & DD-MM-YYYY Excel Export', async () => {
+    const app = buildServer();
+
+    // 19a. Exact user example with DD-MM-YYYY inputs, BEGINNING timing, 4 rounded deed slabs
+    const calcRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/calculate',
+        payload: {
+            title: 'Multi-Slab Office 2019-2027',
+            commencementDate: '01-04-2019',
+            endDate: '31-12-2027',
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'BEGINNING',
+            initialDiscountRate: 8,
+            rentSlabs: [
+                { fromDate: '01-04-2019', toDate: '31-10-2021', amount: 139475, label: 'Base Rent' },
+                { fromDate: '01-11-2021', toDate: '31-10-2023', amount: 160396, label: '1st Escalation' },
+                { fromDate: '01-11-2023', toDate: '31-10-2025', amount: 184456, label: '2nd Escalation' },
+                { fromDate: '01-11-2025', toDate: '31-12-2027', amount: 212124, label: 'Final Slab' },
+            ],
+        },
+    });
+    assert.equal(calcRes.statusCode, 200);
+    const body = calcRes.json().data;
+    assert.equal(body.summary.effectiveTermMonths, 105);
+    assert.equal(body.summary.totalPeriods, 105);
+    assert.equal(body.summary.commencementDatePayment, 139475);
+    assert.equal(body.schedule.length, 105);
+
+    // Period 1 (01-04-2019): advance payment capitalized directly into ROU
+    assert.equal(body.schedule[0].date, '2019-04-01');
+    assert.equal(body.schedule[0].payment, 139475);
+    assert.equal(body.schedule[0].principalReduction, -body.schedule[0].interest);
+
+    // Period 31 (01-10-2021) = 139475, Period 32 (01-11-2021) = 160396
+    assert.equal(body.schedule[30].date, '2021-10-01');
+    assert.equal(body.schedule[30].payment, 139475);
+    assert.equal(body.schedule[31].date, '2021-11-01');
+    assert.equal(body.schedule[31].payment, 160396);
+
+    // Period 105 (01-12-2027) = 212124, amortizes to exact 0
+    const last = body.schedule[104];
+    assert.equal(last.date, '2027-12-01');
+    assert.equal(last.payment, 212124);
+    assert.equal(last.closingBalance, 0);
+    assert.equal(last.closingRou, 0);
+
+    // 19b. Mid-lease ₹0 rent holiday + advanceAdjustedPeriods (last 2 months adjusted)
+    const holidayRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/calculate',
+        payload: {
+            title: 'Rent Holiday + Advance Adj',
+            commencementDate: '01-04-2025',
+            endDate: '31-03-2026',
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'BEGINNING',
+            initialDiscountRate: 9,
+            advanceAdjustedPeriods: 2,
+            rentSlabs: [
+                { fromDate: '01-04-2025', toDate: '31-05-2025', amount: 100000 },
+                { fromDate: '01-06-2025', toDate: '31-07-2025', amount: 0, label: 'Mid-lease Rent Holiday' },
+                { fromDate: '01-08-2025', toDate: '31-03-2026', amount: 110000 },
+            ],
+        },
+    });
+    assert.equal(holidayRes.statusCode, 200);
+    const hBody = holidayRes.json().data;
+    assert.equal(hBody.schedule.length, 12);
+    assert.equal(hBody.schedule[2].payment, 0); // Jun 2025 rent holiday
+    assert.equal(hBody.schedule[3].payment, 0); // Jul 2025 rent holiday
+    assert.equal(hBody.schedule[10].payment, 0); // Feb 2026 adjusted from advance
+    assert.equal(hBody.schedule[11].payment, 0); // Mar 2026 adjusted from advance
+    assert.equal(hBody.summary.advanceAdjustedAmount, 220000);
+    assert.equal(hBody.schedule[11].closingBalance, 0);
+
+    // 19c. Excel export formats schedule Date column as DD-MM-YYYY
+    const expRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/export',
+        payload: {
+            title: 'Multi-Slab Office 2019-2027',
+            commencementDate: '01-04-2019',
+            endDate: '31-12-2027',
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'BEGINNING',
+            initialDiscountRate: 8,
+            initialLiability: body.summary.initialLiability,
+            initialROU: body.summary.initialROU,
+            schedule: body.schedule,
+        },
+    });
+    assert.equal(expRes.statusCode, 200);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(expRes.rawPayload as any);
+    const sched = wb.getWorksheet('Amortization Schedule')!;
+    assert.equal(sched.getCell('B2').value, '01-04-2019');
+    assert.equal(sched.getCell('B106').value, '01-12-2027');
+
+    await app.close();
+});

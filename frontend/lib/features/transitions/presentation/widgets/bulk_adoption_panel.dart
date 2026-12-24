@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
+import '../../../../core/utils/formatters.dart';
 import '../../../../core/providers/notifications_provider.dart';
 import '../../../../core/providers/user_provider.dart';
 import '../../../../core/storage/web_storage.dart';
@@ -54,10 +55,10 @@ class _BulkAdoptionPanelState extends ConsumerState<BulkAdoptionPanel> {
     final profile = ref.read(userProfileProvider);
     final fy = profile.financialYearStart;
     final defaultDate = fy.startsWith('January')
-        ? '2026-01-01'
+        ? '01-01-2026'
         : fy.startsWith('July')
-        ? '2026-07-01'
-        : '2026-04-01';
+        ? '01-07-2026'
+        : '01-04-2026';
     _adoptionDateCtrl = TextEditingController(text: defaultDate);
   }
 
@@ -459,7 +460,7 @@ class _BulkAdoptionPanelState extends ConsumerState<BulkAdoptionPanel> {
                         ),
                       ),
                       if (_needsOriginalStart)
-                        _dlgBox('Original Start Date (YYYY-MM-DD) *', origStartCtrl, 220),
+                        _dlgBox('Original Start Date (DD-MM-YYYY) *', origStartCtrl, 220),
                       _dlgBox('Months Left from Adoption Day *', remCtrl, 180),
                       _dlgBox('Current Rent per Period *', rentCtrl, 170),
                       SizedBox(
@@ -549,7 +550,9 @@ class _BulkAdoptionPanelState extends ConsumerState<BulkAdoptionPanel> {
                   'scope': scope,
                   'currency': currency,
                   if (origStartCtrl.text.trim().isNotEmpty)
-                    'originalStartDate': origStartCtrl.text.trim(),
+                    'originalStartDate': normalizeToIsoDateOrEmpty(origStartCtrl.text.trim()).isNotEmpty
+                ? normalizeToIsoDateOrEmpty(origStartCtrl.text.trim())
+                : origStartCtrl.text.trim(),
                   'remainingTermMonths': int.tryParse(remCtrl.text.trim()) ?? 36,
                   'periodicPayment':
                       double.tryParse(rentCtrl.text.replaceAll(',', '').trim()) ?? 0.0,
@@ -624,7 +627,9 @@ class _BulkAdoptionPanelState extends ConsumerState<BulkAdoptionPanel> {
         headers: headers,
         body: jsonEncode({
           'approach': widget.approach,
-          'transitionDate': _adoptionDateCtrl.text.trim(),
+          'transitionDate': normalizeToIsoDateOrEmpty(_adoptionDateCtrl.text.trim()).isNotEmpty
+              ? normalizeToIsoDateOrEmpty(_adoptionDateCtrl.text.trim())
+              : _adoptionDateCtrl.text.trim(),
           'defaultIBR': double.tryParse(_defaultIbrCtrl.text.trim()) ?? 9.25,
           'taxRate': double.tryParse(_taxRateCtrl.text.trim()) ?? 25.0,
           'applyShortTermExpedient': _applyShortTerm,
@@ -828,7 +833,7 @@ class _BulkAdoptionPanelState extends ConsumerState<BulkAdoptionPanel> {
                   TextField(
                     controller: _adoptionDateCtrl,
                     decoration: const InputDecoration(
-                      labelText: 'First-Time Adoption Date (YYYY-MM-DD)',
+                      labelText: 'First-Time Adoption Date (DD-MM-YYYY)',
                       helperText: 'First day of the financial year adopting standard',
                       border: OutlineInputBorder(),
                       isDense: true,
@@ -1052,7 +1057,7 @@ class _BulkAdoptionPanelState extends ConsumerState<BulkAdoptionPanel> {
                             ),
                           ),
                           if (_needsOriginalStart)
-                            DataCell(Text((l['originalStartDate'] ?? '—').toString())),
+                            DataCell(Text(formatDateStrDdMmYyyy(l['originalStartDate'] ?? '—'))),
                           DataCell(Text('${rem}m${ext > 0 ? ' +${ext}m ext' : ''}')),
                           DataCell(
                             Text(
