@@ -1,6 +1,7 @@
 import Decimal from 'decimal.js';
 import { calculatePresentValue } from './leaseMath';
 import { AmortizationRow, generateAmortizationSchedule } from './amortization';
+import { addMonthsSafe, parseIsoDateUTC, formatIsoDateUTC } from '../helpers';
 
 export type ModificationType =
     | 'MODIFICATION_REVISED_IBR'     // Ind AS 116.45(c) / 41: Term change, rent mod, scope decrease
@@ -89,6 +90,12 @@ export function processLeaseModification(
     const startingLiability = new Decimal(lastPeriodBeforeMod.closingLiability);
     const startingRou = new Decimal(lastPeriodBeforeMod.closingRou);
     const lastFrozenDate = lastPeriodBeforeMod.date || new Date().toISOString().split('T')[0];
+    const monthsPerPeriod = Math.max(1, Math.round(12 / (periodsPerYear || 12)));
+    // For BEGINNING leases, Period k-1 is dated at the START of Period k-1, so Period k starts 1 period later.
+    // For END/MID/CUSTOM leases, Period k-1 is dated at the END of Period k-1, which IS the start of Period k.
+    const prospectiveBaseDate = paymentTiming === 'BEGINNING'
+        ? formatIsoDateUTC(addMonthsSafe(parseIsoDateUTC(lastFrozenDate), monthsPerPeriod))
+        : lastFrozenDate;
 
     const journalEntries: JournalEntryLine[] = [];
 
@@ -101,7 +108,7 @@ export function processLeaseModification(
         );
         const sepRou = new Decimal(sepLiability);
         const sepSchedule = generateAmortizationSchedule(
-            sepLiability, sepRou, sepFlows, sepRate, periodsPerYear, lastFrozenDate, paymentTiming, ibrType
+            sepLiability, sepRou, sepFlows, sepRate, periodsPerYear, prospectiveBaseDate, paymentTiming, ibrType
         );
 
         journalEntries.push(
@@ -365,7 +372,7 @@ export function processLeaseModification(
         newRemainingCashFlows,
         discountRateApplied,
         periodsPerYear,
-        lastFrozenDate,
+        prospectiveBaseDate,
         paymentTiming,
         ibrType,
         {

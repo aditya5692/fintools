@@ -2,9 +2,11 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
+import '../../../../core/storage/web_storage.dart';
 import '../../../../core/utils/formatters.dart';
 import '../../../../core/widgets/responsive_widgets.dart';
 import '../../../../core/providers/notifications_provider.dart';
+import '../../../../core/providers/user_provider.dart';
 import '../../../audit/data/audit_service.dart';
 import '../../../lease_contracts/data/lease_contract_model.dart';
 import '../../../lease_contracts/providers/lease_contracts_provider.dart';
@@ -18,34 +20,75 @@ class ReportingPage extends ConsumerStatefulWidget {
 }
 
 class _ReportingPageState extends ConsumerState<ReportingPage> {
-  final _periodStartCtrl = TextEditingController(text: '');
+  static String _defaultFyStartDdMmYyyy(DateTime refDate, {int fyStartMonth = 4}) {
+    final fyYear = refDate.month >= fyStartMonth ? refDate.year : refDate.year - 1;
+    return formatDateDdMmYyyy(DateTime(fyYear, fyStartMonth, 1));
+  }
+
+  late final TextEditingController _periodStartCtrl;
   final _dateCtrl = TextEditingController(
     text: formatDateDdMmYyyy(DateTime.now()),
   );
   final _taxRateCtrl = TextEditingController(text: '25.0');
   final Map<String, bool> _selectedLeases = {};
   Map<String, dynamic>? _reportData;
+  bool _isReportStale = false;
   bool _isLoading = false;
   bool _isExporting = false;
   bool _showYearWise = false;
   String? _lockedUntilDate;
 
+  @override
+  void initState() {
+    super.initState();
+    final fyPref = ref.read(userProfileProvider).financialYearStart;
+    final fyStartMonth = fyPref.startsWith('January')
+        ? 1
+        : (fyPref.startsWith('July') ? 7 : 4);
+    _periodStartCtrl = TextEditingController(
+      text: _defaultFyStartDdMmYyyy(DateTime.now(), fyStartMonth: fyStartMonth),
+    );
+    final savedLock = readLocalStorage('fintools_period_lock_until');
+    if (savedLock != null && savedLock.isNotEmpty) {
+      _lockedUntilDate = savedLock;
+    }
+    _periodStartCtrl.addListener(_markStaleIfReportLoaded);
+    _dateCtrl.addListener(_markStaleIfReportLoaded);
+    _taxRateCtrl.addListener(_markStaleIfReportLoaded);
+  }
+
+  void _markStaleIfReportLoaded() {
+    if (_reportData != null && !_isReportStale && mounted) {
+      setState(() => _isReportStale = true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _periodStartCtrl.dispose();
+    _dateCtrl.dispose();
+    _taxRateCtrl.dispose();
+    super.dispose();
+  }
+
   Future<void> _lockReportingPeriod() async {
     final cutoffDisplay = _dateCtrl.text.trim();
     final cutoff = normalizeToIsoDateOrEmpty(cutoffDisplay);
     if (cutoff.isEmpty) return;
+    final cutoffDdMmYyyy = formatDateStrDdMmYyyy(cutoff);
     try {
       await LeaseApiService.createPeriodLock(
         lockedUntil: cutoff,
         reason: 'ICFR Period Close Lock from Reporting',
       );
+      writeLocalStorage('fintools_period_lock_until', cutoff);
       ref
           .read(onboardingProgressProvider.notifier)
           .markDisclosuresGenerated();
       ref.read(notificationsProvider.notifier).notify(
         title: 'Reporting Period Locked (ICFR)',
         message:
-            'Lease transactions locked on or before $cutoff to protect audited closing balances.',
+            'Lease transactions locked on or before $cutoffDdMmYyyy to protect audited closing balances.',
         category: NotificationCategory.reports,
         severity: NotificationSeverity.warning,
         actionRoute: '/reporting',
@@ -54,21 +97,22 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
       ref.read(auditServiceProvider).logEvent(
         action: 'Period Locked',
         module: 'Reporting',
-        details: 'ICFR Period Close Lock recorded through $cutoff.',
+        details: 'ICFR Period Close Lock recorded through $cutoffDdMmYyyy.',
       );
       if (!mounted) return;
       setState(() => _lockedUntilDate = cutoff);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('ICFR Period Close Lock recorded through $cutoff'),
+          content: Text('ICFR Period Close Lock recorded through $cutoffDdMmYyyy'),
           backgroundColor: const Color(0xFF0F172A),
         ),
       );
     } catch (_) {
+      writeLocalStorage('fintools_period_lock_until', cutoff);
       // Even if Postgres is offline, reflect local session close lock feedback
       ref.read(notificationsProvider.notifier).notify(
         title: 'Reporting Period Locked',
-        message: 'Local ICFR period lock set through $cutoff.',
+        message: 'Local ICFR period lock set through $cutoffDdMmYyyy.',
         category: NotificationCategory.reports,
         severity: NotificationSeverity.warning,
         actionRoute: '/reporting',
@@ -77,13 +121,13 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
       ref.read(auditServiceProvider).logEvent(
         action: 'Period Locked',
         module: 'Reporting',
-        details: 'Local ICFR Period Close Lock recorded through $cutoff.',
+        details: 'Local ICFR Period Close Lock recorded through $cutoffDdMmYyyy.',
       );
       if (!mounted) return;
       setState(() => _lockedUntilDate = cutoff);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Period lock set locally through $cutoff'),
+          content: Text('Period lock set locally through $cutoffDdMmYyyy'),
           backgroundColor: const Color(0xFF4F46E5),
         ),
       );
@@ -120,7 +164,10 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
       );
       if (response.statusCode == 200) {
         final body = jsonDecode(response.body) as Map<String, dynamic>;
-        setState(() => _reportData = body['data'] as Map<String, dynamic>?);
+        setState(() {
+          _reportData = body['data'] as Map<String, dynamic>?;
+          _isReportStale = false;
+        });
         ref
             .read(onboardingProgressProvider.notifier)
             .markDisclosuresGenerated();
@@ -163,9 +210,11 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
           .toList();
       if (selected.isEmpty) throw Exception('Select at least one lease');
       final repIso = normalizeToIsoDateOrEmpty(_dateCtrl.text.trim());
+      final startIso = normalizeToIsoDateOrEmpty(_periodStartCtrl.text.trim());
       await LeaseApiService.exportPortfolio(
         repIso.isNotEmpty ? repIso : _dateCtrl.text.trim(),
         selected.map((c) => c.toApiMap()).toList(),
+        periodStartDate: startIso.isNotEmpty ? startIso : null,
       );
       ref
           .read(onboardingProgressProvider.notifier)
@@ -236,6 +285,52 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
             _controlPanel(contracts, selectedCount),
             const SizedBox(height: 24),
             _leaseSelector(contracts),
+            if (_reportData != null && _isReportStale) ...[
+              const SizedBox(height: 16),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 12,
+                ),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFFFBEB),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: const Color(0xFFF59E0B)),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.sync_problem_outlined,
+                      color: Color(0xFFB45309),
+                      size: 20,
+                    ),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Text(
+                        'Date range, tax rate, or lease selection changed since this report was generated. Refresh to update numbers.',
+                        style: TextStyle(
+                          color: Color(0xFF92400E),
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    ElevatedButton(
+                      onPressed: _isLoading
+                          ? null
+                          : () => _generateReport(contracts),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFFD97706),
+                        foregroundColor: Colors.white,
+                      ),
+                      child: const Text('Refresh Now'),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             const SizedBox(height: 24),
             if (_reportData != null) _reportSummary(),
             if (_reportData != null) const SizedBox(height: 24),
@@ -399,7 +494,7 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
           ),
           label: Text(
             _lockedUntilDate != null
-                ? 'Locked ≤ $_lockedUntilDate'
+                ? 'Locked ≤ ${formatDateStrDdMmYyyy(_lockedUntilDate)}'
                 : 'Lock Period (ICFR)',
           ),
           style: OutlinedButton.styleFrom(
@@ -461,6 +556,7 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
                     for (final c in contracts) {
                       _selectedLeases[c.id] = true;
                     }
+                    if (_reportData != null) _isReportStale = true;
                   }),
                   child: const Text('Select All'),
                 ),
@@ -469,6 +565,7 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
                     for (final c in contracts) {
                       _selectedLeases[c.id] = false;
                     }
+                    if (_reportData != null) _isReportStale = true;
                   }),
                   child: const Text('Deselect All'),
                 ),
@@ -493,7 +590,10 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
                       : const Color(0xFF475569),
                 ),
               ),
-              onSelected: (v) => setState(() => _selectedLeases[c.id] = v),
+              onSelected: (v) => setState(() {
+                _selectedLeases[c.id] = v;
+                if (_reportData != null) _isReportStale = true;
+              }),
               selectedColor: const Color(0xFFEEF2FF),
               checkmarkColor: const Color(0xFF4F46E5),
             );
@@ -520,26 +620,41 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
-                'Report Summary — ${s['reportingDate']}',
+                s['periodStartDate'] != null
+                    ? 'Report Summary — ${formatDateStrDdMmYyyy(s['periodStartDate'])} to ${formatDateStrDdMmYyyy(s['reportingDate'])}'
+                    : 'Report Summary — As of ${formatDateStrDdMmYyyy(s['reportingDate'])} (Single Month P&L)',
                 style: const TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w600,
                   color: Color(0xFF0F172A),
                 ),
               ),
-              Row(
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
                 children: [
                   _pill(
                     'Active',
                     '${s['activeLeases']}',
                     const Color(0xFF10B981),
                   ),
-                  const SizedBox(width: 8),
                   _pill(
                     'Expired',
                     '${s['expiredLeases']}',
                     const Color(0xFFF59E0B),
                   ),
+                  if (((s['notYetCommencedLeases'] as num?) ?? 0) > 0)
+                    _pill(
+                      'Not Commenced',
+                      '${s['notYetCommencedLeases']}',
+                      const Color(0xFF3B82F6),
+                    ),
+                  if (((s['exemptLeases'] as num?) ?? 0) > 0)
+                    _pill(
+                      'Exempt',
+                      '${s['exemptLeases']}',
+                      const Color(0xFF8B5CF6),
+                    ),
                 ],
               ),
             ],
@@ -561,12 +676,16 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
                 const Color(0xFF8B5CF6),
               ),
               _sc(
-                'Period Interest',
+                s['periodStartDate'] != null
+                    ? 'Period Interest'
+                    : 'Current Month Interest',
                 '₹${_f((s['totalInterestForPeriod'] as num).toDouble())}',
                 const Color(0xFFF59E0B),
               ),
               _sc(
-                'Period Depreciation',
+                s['periodStartDate'] != null
+                    ? 'Period Depreciation'
+                    : 'Current Month Depreciation',
                 '₹${_f((s['totalDepreciationForPeriod'] as num).toDouble())}',
                 const Color(0xFF10B981),
               ),
@@ -1091,14 +1210,34 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
                       ),
                     ),
                     DataCell(
-                      Text(
-                        exp ? 'Expired' : 'Active',
-                        style: TextStyle(
-                          color: exp
-                              ? const Color(0xFFF59E0B)
-                              : const Color(0xFF10B981),
-                          fontSize: 12,
-                        ),
+                      Builder(
+                        builder: (_) {
+                          final notCommenced = m['isNotYetCommenced'] == true;
+                          final isExempt = m['isExempt'] == true;
+                          final String statusLabel;
+                          final Color statusColor;
+                          if (notCommenced) {
+                            statusLabel = 'Not Commenced';
+                            statusColor = const Color(0xFF3B82F6);
+                          } else if (isExempt) {
+                            statusLabel = 'Exempt';
+                            statusColor = const Color(0xFF8B5CF6);
+                          } else if (exp) {
+                            statusLabel = 'Expired';
+                            statusColor = const Color(0xFFF59E0B);
+                          } else {
+                            statusLabel = 'Active';
+                            statusColor = const Color(0xFF10B981);
+                          }
+                          return Text(
+                            statusLabel,
+                            style: TextStyle(
+                              color: statusColor,
+                              fontWeight: FontWeight.w600,
+                              fontSize: 12,
+                            ),
+                          );
+                        },
                       ),
                     ),
                   ],
@@ -1156,16 +1295,10 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
   );
 
   String _f(double v) {
-    if (v >= 10000000) return '${(v / 10000000).toStringAsFixed(2)} Cr';
-    if (v >= 100000) return '${(v / 100000).toStringAsFixed(2)} L';
-    return v.toStringAsFixed(2);
-  }
-
-  @override
-  void dispose() {
-    _periodStartCtrl.dispose();
-    _dateCtrl.dispose();
-    _taxRateCtrl.dispose();
-    super.dispose();
+    final absV = v.abs();
+    final sign = v < 0 ? '-' : '';
+    if (absV >= 10000000) return '$sign${(absV / 10000000).toStringAsFixed(2)} Cr';
+    if (absV >= 100000) return '$sign${(absV / 100000).toStringAsFixed(2)} L';
+    return '$sign${formatInr(absV, decimals: 2)}';
   }
 }

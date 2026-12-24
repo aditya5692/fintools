@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:fl_chart/fl_chart.dart';
 import '../../../../core/providers/user_provider.dart';
+import '../../../../core/utils/formatters.dart';
 import '../../../../core/widgets/responsive_widgets.dart';
 import '../../../lease_contracts/providers/lease_contracts_provider.dart';
 import '../../../onboarding/getting_started_card.dart';
@@ -22,7 +23,12 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
   @override
   void initState() {
     super.initState();
-    _selectedFYYear = DateTime.now().year;
+    final now = DateTime.now();
+    final fySetting = ref.read(userProfileProvider).financialYearStart;
+    final fyStartMonth = fySetting == 'April 1'
+        ? 4
+        : (fySetting == 'July 1' ? 7 : 1);
+    _selectedFYYear = now.month >= fyStartMonth ? now.year : now.year - 1;
   }
 
   DateTime _getFYStart(int year, String fySetting) {
@@ -157,22 +163,50 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
       bucketDepreciation[bi] += monthlyDepreciation[i];
     }
 
+    final curSymbol = user.currency == 'INR'
+        ? '₹'
+        : (user.currency == 'USD'
+              ? '\$'
+              : (user.currency == 'EUR' ? '€' : '${user.currency} '));
+
     String formatAmt(num amt) {
-      if (amt >= 10000000) {
-        return '${user.currency} ${(amt / 10000000).toStringAsFixed(2)} Cr';
+      final sign = amt < 0 ? '-' : '';
+      final a = amt.abs().toDouble();
+      if (user.currency == 'INR') {
+        if (a >= 10000000) {
+          return '$sign$curSymbol${(a / 10000000).toStringAsFixed(2)} Cr';
+        }
+        if (a >= 100000) {
+          return '$sign$curSymbol${(a / 100000).toStringAsFixed(2)} L';
+        }
+        return '$sign$curSymbol${formatInr(a, decimals: 0)}';
       }
-      if (amt >= 100000) {
-        return '${user.currency} ${(amt / 100000).toStringAsFixed(2)} L';
-      }
-      return '${user.currency} ${NumberFormat.decimalPattern().format(amt)}';
+      return '$sign$curSymbol${NumberFormat.decimalPattern().format(a.round())}';
     }
 
+    // Dynamically expand Financial Year options to cover the entire lease portfolio
+    final nowYear = DateTime.now().year;
+    int minYr = nowYear - 2;
+    int maxYr = nowYear + 1;
+    final fyStartMo = user.financialYearStart == 'April 1'
+        ? 4
+        : (user.financialYearStart == 'July 1' ? 7 : 1);
+    for (final c in activeContracts) {
+      for (final r in c.schedule) {
+        final d = r['date'] != null ? DateTime.tryParse(r['date'].toString()) : null;
+        if (d != null) {
+          final fyY = d.month >= fyStartMo ? d.year : d.year - 1;
+          if (fyY < minYr) minYr = fyY;
+          if (fyY > maxYr) maxYr = fyY;
+        }
+      }
+    }
     final List<int> yearOptions = [
-      DateTime.now().year - 2,
-      DateTime.now().year - 1,
-      DateTime.now().year,
-      DateTime.now().year + 1,
+      for (int y = minYr; y <= maxYr; y++) y,
     ];
+    if (!yearOptions.contains(_selectedFYYear)) {
+      _selectedFYYear = yearOptions.last;
+    }
 
     return SingleChildScrollView(
       padding: responsivePagePadding(context),
@@ -414,6 +448,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                 rows: recentLeases.map((l) {
                   return _contractRow(
                     context,
+                    l.id,
                     l.title,
                     l.lessee ?? user.companyName,
                     formatAmt(l.initialLiability),
@@ -527,8 +562,13 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                           const Color(0xFFF59E0B),
                           const Color(0xFF10B981),
                         ];
+                        final compactVal = s.y >= 10000000
+                            ? '₹${(s.y / 10000000).toStringAsFixed(2)} Cr'
+                            : s.y >= 100000
+                            ? '₹${(s.y / 100000).toStringAsFixed(2)} L'
+                            : '₹${formatInr(s.y, decimals: 0)}';
                         return LineTooltipItem(
-                          '${labels[s.barIndex]}: ${NumberFormat.compactCurrency(symbol: '').format(s.y)}',
+                          '${labels[s.barIndex]}: $compactVal',
                           TextStyle(
                             color: colors[s.barIndex],
                             fontWeight: FontWeight.bold,
@@ -578,10 +618,13 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
                         if (value == maxY || value == 0) {
                           return const SizedBox();
                         }
+                        final axisLabel = value >= 10000000
+                            ? '${(value / 10000000).toStringAsFixed(1)}Cr'
+                            : value >= 100000
+                            ? '${(value / 100000).toStringAsFixed(1)}L'
+                            : formatInr(value, decimals: 0);
                         return Text(
-                          NumberFormat.compactCurrency(
-                            symbol: '',
-                          ).format(value),
+                          axisLabel,
                           style: const TextStyle(
                             color: Color(0xFF94A3B8),
                             fontSize: 11,
@@ -697,7 +740,12 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
     String period,
   ) {
     final bucketCount = payments.length;
-    final NumberFormat numFmt = NumberFormat.decimalPattern();
+    final prefix = currency == 'INR'
+        ? '₹'
+        : (currency == 'USD' ? '\$' : (currency == 'EUR' ? '€' : '$currency '));
+    String fmtCell(double v) => currency == 'INR'
+        ? '$prefix${formatInr(v, decimals: 0)}'
+        : '$prefix${NumberFormat.decimalPattern().format(v.round())}';
 
     return ScrollableDataTable(
       child: DataTable(
@@ -720,12 +768,10 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
           return DataRow(
             cells: [
               DataCell(Text(_bucketLabel(i, fyStart, period))),
-              DataCell(Text('$currency ${numFmt.format(payments[i].round())}')),
-              DataCell(Text('$currency ${numFmt.format(expenses[i].round())}')),
-              DataCell(Text('$currency ${numFmt.format(interest[i].round())}')),
-              DataCell(
-                Text('$currency ${numFmt.format(depreciation[i].round())}'),
-              ),
+              DataCell(Text(fmtCell(payments[i]))),
+              DataCell(Text(fmtCell(expenses[i]))),
+              DataCell(Text(fmtCell(interest[i]))),
+              DataCell(Text(fmtCell(depreciation[i]))),
             ],
           );
         }),
@@ -735,6 +781,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
 
   DataRow _contractRow(
     BuildContext context,
+    String leaseId,
     String ref,
     String entity,
     String liability,
@@ -770,7 +817,7 @@ class _DashboardPageState extends ConsumerState<DashboardPage> {
         DataCell(
           TextButton(
             onPressed: () {
-              context.go('/contracts');
+              context.go('/contracts?leaseId=${Uri.encodeComponent(leaseId)}');
             },
             child: const Text(
               'View Details',

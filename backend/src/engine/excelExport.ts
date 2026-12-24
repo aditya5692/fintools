@@ -1,6 +1,14 @@
 import ExcelJS from 'exceljs';
 import Decimal from 'decimal.js';
-import { computePeriodicRate, FREQ_MAP, computeElapsedPeriods, formatDdMmYyyy } from '../helpers';
+import {
+    computePeriodicRate,
+    FREQ_MAP,
+    computeElapsedPeriods,
+    formatDdMmYyyy,
+    getPaymentTimingFraction,
+    parseIsoDateUTC,
+    formatIsoDateUTC,
+} from '../helpers';
 
 interface ScheduleRow {
     period: number;
@@ -37,6 +45,7 @@ export interface ExcelExportOptions {
     schedule: ScheduleRow[];
     paymentFrequency?: string;
     paymentTiming?: string;
+    paymentDayOfMonth?: number;
     ibrType?: string;
     initialDirectCosts?: number;
     leaseIncentives?: number;
@@ -44,6 +53,7 @@ export interface ExcelExportOptions {
     securityDeposit?: number;
     prepaidRent?: number;
     prepaidLeasePayments?: number;
+    commencementDatePayment?: number;
     status?: string;
     modificationHistory?: ModificationHistoryEntry[];
 }
@@ -60,23 +70,44 @@ function sanitizeExcelText(value: string): string {
 }
 
 /**
- * Builds the exact Excel interest formula matching the engine's effective interest basis.
+ * Builds the exact Excel interest formula matching the engine's effective interest basis,
+ * referencing a live Periodic Rate cell (rateRef) and supporting Advance Day-0, BEGINNING,
+ * MID, CUSTOM day-of-month two-stage compounding, and END timings.
  */
 function buildInterestFormula(
     excelRow: number,
-    periodicRateNum: number,
+    rateRef: string,
     paymentTiming: string,
-    openingCol = 'C',
-    paymentCol = 'D'
+    options: {
+        openingCol?: string;
+        paymentCol?: string;
+        paymentDayOfMonth?: number;
+        isAdvanceDay0?: boolean;
+    } = {}
 ): string {
+    const openingCol = options.openingCol ?? 'C';
+    const paymentCol = options.paymentCol ?? 'D';
+    if (options.isAdvanceDay0) {
+        return `ROUND(${openingCol}${excelRow}*${rateRef},4)`;
+    }
     if (paymentTiming === 'BEGINNING') {
-        return `ROUND(MAX(0,${openingCol}${excelRow}-${paymentCol}${excelRow})*${periodicRateNum},4)`;
+        return `ROUND(MAX(0,${openingCol}${excelRow}-${paymentCol}${excelRow})*${rateRef},4)`;
     }
-    if (paymentTiming === 'MID') {
-        const halfRate = new Decimal(1).plus(periodicRateNum).sqrt().minus(1).toNumber();
-        return `ROUND(${openingCol}${excelRow}*${halfRate}+MAX(0,${openingCol}${excelRow}*(1+${halfRate})-${paymentCol}${excelRow})*${halfRate},4)`;
+    const timingFraction = getPaymentTimingFraction(paymentTiming, options.paymentDayOfMonth);
+    if (paymentTiming === 'MID' || (paymentTiming === 'CUSTOM' && timingFraction > 0 && timingFraction < 1)) {
+        const f = Number(timingFraction.toFixed(10));
+        const oneMinusF = Number((1 - timingFraction).toFixed(10));
+        return `ROUND(${openingCol}${excelRow}*((1+${rateRef})^${f}-1)+(${openingCol}${excelRow}*(1+${rateRef})^${f}-${paymentCol}${excelRow})*((1+${rateRef})^${oneMinusF}-1),4)`;
     }
-    return `ROUND(${openingCol}${excelRow}*${periodicRateNum},4)`;
+    return `ROUND(${openingCol}${excelRow}*${rateRef},4)`;
+}
+
+function detectAdvanceDay0Row(row: ScheduleRow | undefined, index: number, paymentTiming: string): boolean {
+    if (!row || index !== 0 || paymentTiming !== 'BEGINNING') return false;
+    return (
+        safeNum(row.payment) > 0 &&
+        Math.abs((safeNum(row.openingBalance) + safeNum(row.interest)) - safeNum(row.closingBalance)) < 0.5
+    );
 }
 
 const CLEAN_PAGE_SETUP = {
@@ -114,27 +145,38 @@ export async function generateLeaseExcel(opts: ExcelExportOptions): Promise<Uint
         { header: 'Value', key: 'value', width: 28 },
     ];
 
+    const firstRowAdvanceDay0 = detectAdvanceDay0Row(opts.schedule[0], 0, paymentTiming);
+    const inferredDay0Payment = opts.commencementDatePayment != null
+        ? safeNum(opts.commencementDatePayment)
+        : (firstRowAdvanceDay0 ? safeNum(opts.schedule[0]?.payment) : 0);
+    const annualRateDec = safeNum(opts.discountRate) / 100;
+    const periodicRateFormula = ibrType === 'PERIOD_SPECIFIC'
+        ? 'B8'
+        : `(1+B8)^(1/${periodsPerYear})-1`;
+
     const summaryData = [
         { param: 'Contract Title', value: safeTitle }, // B2
         { param: 'Lease Term (Months)', value: opts.termMonths }, // B3
         { param: 'Scheduled Periods', value: opts.schedule.length }, // B4
         { param: 'Base Periodic Payment', value: opts.monthlyPayment }, // B5
         { param: 'Payment Frequency', value: paymentFrequency }, // B6
-        { param: 'Payment Timing', value: paymentTiming }, // B7
-        { param: 'Discount Rate (IBR)', value: `${opts.discountRate}% (${ibrType})` }, // B8
-        { param: 'Effective Periodic Rate', value: periodicRate.toNumber() }, // B9
+        { param: 'Payment Timing', value: paymentTiming === 'CUSTOM' && opts.paymentDayOfMonth ? `CUSTOM (Day ${opts.paymentDayOfMonth})` : paymentTiming }, // B7
+        { param: `Discount Rate (IBR — ${ibrType})`, value: annualRateDec }, // B8
+        { param: 'Effective Periodic Rate', value: { formula: periodicRateFormula, result: periodicRate.toNumber() } as any }, // B9
         { param: 'Initial Direct Costs', value: opts.initialDirectCosts || 0 }, // B10
         { param: 'Lease Incentives', value: opts.leaseIncentives || 0 }, // B11
         { param: 'Restoration Costs (PV)', value: opts.restorationCosts || 0 }, // B12
         { param: 'Security Deposit (Gross)', value: opts.securityDeposit || 0 }, // B13
         { param: 'Prepaid Rent (Deposit + Upfront)', value: (opts.prepaidRent || 0) + (opts.prepaidLeasePayments || 0) }, // B14
-        { param: 'Initial Lease Liability', value: opts.initialLiability }, // B15
-        { param: 'Initial ROU Asset', value: { formula: 'B15+B10+B12-B11+B14', result: opts.initialROU } as any }, // B16
+        { param: 'Commencement Day-0 Advance Payment', value: inferredDay0Payment }, // B15
+        { param: 'Initial Lease Liability', value: opts.initialLiability }, // B16
+        { param: 'Initial ROU Asset', value: { formula: 'B16+B10+B12-B11+B14+B15', result: opts.initialROU } as any }, // B17
     ];
 
     summaryData.forEach(row => summarySheet.addRow(row));
+    summarySheet.getCell('B8').numFmt = '0.00%';
     summarySheet.getCell('B9').numFmt = '0.000000%';
-    ['B5', 'B10', 'B11', 'B12', 'B13', 'B14', 'B15', 'B16'].forEach(ref => {
+    ['B5', 'B10', 'B11', 'B12', 'B13', 'B14', 'B15', 'B16', 'B17'].forEach(ref => {
         summarySheet.getCell(ref).numFmt = '#,##0.00';
     });
 
@@ -193,8 +235,8 @@ export async function generateLeaseExcel(opts: ExcelExportOptions): Promise<Uint
         }
     }
 
-    // ---------- Sheet 2: Amortization Schedule (Pure Columns + Dedicated Remeasurement Columns) ----------
-    const scheduleSheet = workbook.addWorksheet('Amortization Schedule', {
+    // ---------- Sheet 2: Amortisation Schedule (Pure Columns + Dedicated Remeasurement Columns) ----------
+    const scheduleSheet = workbook.addWorksheet('Amortisation Schedule', {
         properties: { tabColor: { argb: 'FF10B981' } },
         pageSetup: CLEAN_PAGE_SETUP,
     });
@@ -242,7 +284,7 @@ export async function generateLeaseExcel(opts: ExcelExportOptions): Promise<Uint
         return new Uint8Array(buffer);
     }
 
-    const rateNum = periodicRate.toNumber();
+    const summaryRateRef = 'Summary!$B$9';
 
     let seenMod = false;
     opts.schedule.forEach((row, index) => {
@@ -282,6 +324,10 @@ export async function generateLeaseExcel(opts: ExcelExportOptions): Promise<Uint
         }
 
         const isLastRow = index === opts.schedule.length - 1;
+        const isAdvanceDay0 = detectAdvanceDay0Row(row, index, paymentTiming);
+        const principalVal = isAdvanceDay0
+            ? -safeNum(row.interest)
+            : safeNum(new Decimal(safeNum(row.payment)).minus(safeNum(row.interest)).toNumber());
 
         if (hasAnyScheduleMod) {
             const carryLiab = isModRow ? prevClosingLiab : revisedOpeningLiab;
@@ -304,6 +350,15 @@ export async function generateLeaseExcel(opts: ExcelExportOptions): Promise<Uint
             });
             const r = addedRow.number;
 
+            // Link Opening Liability & Opening ROU to prior row Closing (or Summary on row 2)
+            if (index === 0) {
+                scheduleSheet.getCell(`C${r}`).value = { formula: 'Summary!$B$16', result: carryLiab } as any;
+                scheduleSheet.getCell(`J${r}`).value = { formula: 'Summary!$B$17', result: carryRou } as any;
+            } else {
+                scheduleSheet.getCell(`C${r}`).value = { formula: `I${r - 1}`, result: carryLiab } as any;
+                scheduleSheet.getCell(`J${r}`).value = { formula: `M${r - 1}`, result: carryRou } as any;
+            }
+
             // E = C + D (Opening Liab + Liab Remeasurement = Revised Liab)
             scheduleSheet.getCell(`E${r}`).value = {
                 formula: `C${r}+D${r}`,
@@ -315,15 +370,19 @@ export async function generateLeaseExcel(opts: ExcelExportOptions): Promise<Uint
                 scheduleSheet.getCell(`G${r}`).value = safeNum(row.interest);
             } else {
                 scheduleSheet.getCell(`G${r}`).value = {
-                    formula: buildInterestFormula(r, rateNum, paymentTiming, 'E', 'F'),
+                    formula: buildInterestFormula(r, summaryRateRef, paymentTiming, {
+                        openingCol: 'E',
+                        paymentCol: 'F',
+                        paymentDayOfMonth: opts.paymentDayOfMonth,
+                        isAdvanceDay0,
+                    }),
                     result: safeNum(row.interest),
                 } as any;
             }
-            // H = F - G (Payment - Interest = Principal)
-            scheduleSheet.getCell(`H${r}`).value = {
-                formula: `F${r}-G${r}`,
-                result: safeNum(new Decimal(safeNum(row.payment)).minus(safeNum(row.interest)).toNumber()),
-            } as any;
+            // H = Principal Repaid (-G on Advance Day-0, else F - G)
+            scheduleSheet.getCell(`H${r}`).value = isAdvanceDay0
+                ? { formula: `-G${r}`, result: principalVal } as any
+                : { formula: `F${r}-G${r}`, result: principalVal } as any;
             // I = E - H (Revised Liab - Principal = Closing Liab)
             scheduleSheet.getCell(`I${r}`).value = {
                 formula: `E${r}-H${r}`,
@@ -361,18 +420,31 @@ export async function generateLeaseExcel(opts: ExcelExportOptions): Promise<Uint
             });
             const excelRow = addedRow.number;
 
+            // Link Opening Liability & Opening ROU cleanly from Summary (P1) and prior Closing (P2..PN)
+            if (index === 0) {
+                scheduleSheet.getCell(`C${excelRow}`).value = { formula: 'Summary!$B$16', result: revisedOpeningLiab } as any;
+                scheduleSheet.getCell(`H${excelRow}`).value = { formula: 'Summary!$B$17', result: revisedOpeningRou } as any;
+            } else {
+                scheduleSheet.getCell(`C${excelRow}`).value = { formula: `G${excelRow - 1}`, result: revisedOpeningLiab } as any;
+                scheduleSheet.getCell(`H${excelRow}`).value = { formula: `J${excelRow - 1}`, result: revisedOpeningRou } as any;
+            }
+
             if (isLastRow) {
                 scheduleSheet.getCell(`E${excelRow}`).value = safeNum(row.interest);
             } else {
                 scheduleSheet.getCell(`E${excelRow}`).value = {
-                    formula: buildInterestFormula(excelRow, rateNum, paymentTiming),
+                    formula: buildInterestFormula(excelRow, summaryRateRef, paymentTiming, {
+                        openingCol: 'C',
+                        paymentCol: 'D',
+                        paymentDayOfMonth: opts.paymentDayOfMonth,
+                        isAdvanceDay0,
+                    }),
                     result: safeNum(row.interest),
                 } as any;
             }
-            scheduleSheet.getCell(`F${excelRow}`).value = {
-                formula: `D${excelRow}-E${excelRow}`,
-                result: safeNum(new Decimal(safeNum(row.payment)).minus(safeNum(row.interest)).toNumber()),
-            } as any;
+            scheduleSheet.getCell(`F${excelRow}`).value = isAdvanceDay0
+                ? { formula: `-E${excelRow}`, result: principalVal } as any
+                : { formula: `D${excelRow}-E${excelRow}`, result: principalVal } as any;
             scheduleSheet.getCell(`G${excelRow}`).value = {
                 formula: `C${excelRow}-F${excelRow}`,
                 result: safeNum(row.closingBalance),
@@ -502,8 +574,8 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
     workbook.creator = 'Fintools — Ind AS 116 / IFRS 16 Portfolio Engine';
     workbook.created = new Date();
 
-    const reportingDate = new Date(opts.reportingDate);
-    const reportingDateIso = reportingDate.toISOString().split('T')[0];
+    const reportingDate = parseIsoDateUTC(opts.reportingDate);
+    const reportingDateIso = formatIsoDateUTC(reportingDate);
 
     // ---------- Sheet 1: Lead Sheet ----------
     const leadSheet = workbook.addWorksheet('Lead Sheet', {
@@ -512,16 +584,19 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
     });
 
     leadSheet.columns = [
-        { header: 'Lease ID', key: 'id', width: 25 },
-        { header: 'Contract Title', key: 'title', width: 30 },
-        { header: 'Commencement Date', key: 'commencement', width: 20 },
+        { header: 'Lease ID', key: 'id', width: 22 },
+        { header: 'Contract Title', key: 'title', width: 28 },
+        { header: 'Commencement Date', key: 'commencement', width: 18 },
         { header: 'Frequency', key: 'frequency', width: 14 },
         { header: 'Discount Rate', key: 'rate', width: 15 },
-        { header: 'Term (Months)', key: 'term', width: 15 },
-        { header: 'Reporting Date', key: 'reportingDate', width: 18 },
-        { header: 'ROU Asset (Reporting Date)', key: 'rou', width: 28 },
+        { header: 'Effective Periodic Rate', key: 'periodicRate', width: 20 },
+        { header: 'Term (Months)', key: 'term', width: 14 },
+        { header: 'Reporting Date', key: 'reportingDate', width: 16 },
+        { header: 'ROU Asset (Reporting Date)', key: 'rou', width: 26 },
         { header: 'Lease Liability (Reporting Date)', key: 'liab', width: 28 },
-        { header: 'Link to Details', key: 'link', width: 22 },
+        { header: 'Total Interest Expense', key: 'totalInterest', width: 22 },
+        { header: 'Total Depreciation', key: 'totalDep', width: 22 },
+        { header: 'Link to Details', key: 'link', width: 20 },
     ];
 
     leadSheet.getRow(1).eachCell(cell => {
@@ -529,8 +604,42 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
     });
 
+    // ---------- Sheet 2: Consolidated Schedule (Calendar-Month Aggregated) ----------
+    const consolidatedSheet = workbook.addWorksheet('Consolidated Schedule', {
+        properties: { tabColor: { argb: 'FF0EA5E9' } },
+        pageSetup: CLEAN_PAGE_SETUP,
+    });
+    consolidatedSheet.columns = [
+        { header: 'Calendar Month', key: 'month', width: 16 },
+        { header: 'Total Opening Liab', key: 'opening', width: 20 },
+        { header: 'Total Payment', key: 'payment', width: 18 },
+        { header: 'Total Interest', key: 'interest', width: 18 },
+        { header: 'Total Principal', key: 'principal', width: 18 },
+        { header: 'Total Closing Liab', key: 'closing', width: 20 },
+        { header: 'Total Opening ROU', key: 'openingRou', width: 20 },
+        { header: 'Total Depreciation', key: 'depreciation', width: 18 },
+        { header: 'Total Closing ROU', key: 'closingRou', width: 20 },
+    ];
+    consolidatedSheet.getRow(1).eachCell(cell => {
+        cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    });
+
+    const consolidatedByMonth = new Map<string, {
+        opening: number;
+        payment: number;
+        interest: number;
+        principal: number;
+        closing: number;
+        openingRou: number;
+        depreciation: number;
+        closingRou: number;
+        refs: Array<{ escapedTab: string; row: number }>;
+    }>();
+
     // ---------- Individual Lease Sheets ----------
     opts.leases.forEach((lease, lIndex) => {
+        const leadRowNum = lIndex + 2; // Row 1 is header on Lead Sheet
         const safeTitle = sanitizeExcelText(lease.title || `Lease ${lIndex + 1}`);
         let safeTabName = `${lease.id || 'Lease'} - ${lease.title || lIndex + 1}`.replace(/[\*\?\/\\\[\]\:']/g, '').trim();
         if (!safeTabName) safeTabName = `Lease ${lIndex + 1}`;
@@ -541,6 +650,8 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
             tabName = `${safeTabName.substring(0, 25)} (${suffix})`;
             suffix++;
         }
+        const escapedTab = tabName.replace(/'/g, "''");
+        const leadRateRef = `'Lead Sheet'!$F$${leadRowNum}`;
 
         const scheduleSheet = workbook.addWorksheet(tabName, {
             properties: { tabColor: { argb: 'FF10B981' } },
@@ -601,18 +712,30 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
             }
 
             const isLastRow = index === scheduleRows.length - 1;
+            const isAdvanceDay0 = detectAdvanceDay0Row(row, index, paymentTiming);
+            const principalVal = isAdvanceDay0
+                ? -safeNum(row.interest)
+                : new Decimal(safeNum(row.payment)).minus(safeNum(row.interest)).toNumber();
+
             if (isLastRow || hasBreakpoint) {
                 scheduleSheet.getCell(`E${excelRow}`).value = row.interest;
             } else {
                 scheduleSheet.getCell(`E${excelRow}`).value = {
-                    formula: buildInterestFormula(excelRow, rateNum, paymentTiming),
+                    formula: buildInterestFormula(excelRow, leadRateRef, paymentTiming, {
+                        openingCol: 'C',
+                        paymentCol: 'D',
+                        paymentDayOfMonth: lease.paymentDayOfMonth,
+                        isAdvanceDay0,
+                    }),
                     result: row.interest,
                 } as any;
             }
-            scheduleSheet.getCell(`F${excelRow}`).value = {
-                formula: `D${excelRow}-E${excelRow}`,
-                result: new Decimal(row.payment).minus(row.interest).toNumber(),
-            } as any;
+            scheduleSheet.getCell(`F${excelRow}`).value = isAdvanceDay0
+                ? { formula: `-E${excelRow}`, result: principalVal } as any
+                : {
+                    formula: `D${excelRow}-E${excelRow}`,
+                    result: principalVal,
+                } as any;
             scheduleSheet.getCell(`G${excelRow}`).value = {
                 formula: `C${excelRow}-F${excelRow}`,
                 result: row.closingBalance,
@@ -621,6 +744,26 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
                 formula: `H${excelRow}-I${excelRow}`,
                 result: row.closingRou ?? 0,
             } as any;
+
+            // Accumulate into Consolidated Schedule (by YYYY-MM) with live cell refs
+            const monthKey = (row.date && row.date.length >= 7)
+                ? row.date.substring(0, 7)
+                : `P${String(index + 1).padStart(4, '0')}`;
+            const cur = consolidatedByMonth.get(monthKey) || {
+                opening: 0, payment: 0, interest: 0, principal: 0,
+                closing: 0, openingRou: 0, depreciation: 0, closingRou: 0,
+                refs: [],
+            };
+            cur.opening += safeNum(row.openingBalance);
+            cur.payment += safeNum(row.payment);
+            cur.interest += safeNum(row.interest);
+            cur.principal += principalVal;
+            cur.closing += safeNum(row.closingBalance);
+            cur.openingRou += safeNum(row.openingRou);
+            cur.depreciation += safeNum(row.depreciation);
+            cur.closingRou += safeNum(row.closingRou);
+            cur.refs.push({ escapedTab, row: excelRow });
+            consolidatedByMonth.set(monthKey, cur);
         });
 
         scheduleSheet.addRow([]);
@@ -639,7 +782,8 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         // Frequency-aware Reporting Date match (respecting pre-commencement leases = 0)
         let closingRou = 0;
         let closingLiab = 0;
-        const commDate = lease.commencementDate ? new Date(lease.commencementDate) : null;
+        let matchedRowExcelNum: number | null = null;
+        const commDate = lease.commencementDate ? parseIsoDateUTC(lease.commencementDate) : null;
 
         if (scheduleRows.length > 0) {
             if (commDate && reportingDate < commDate) {
@@ -649,41 +793,57 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
             } else {
                 // Match by period date if present, otherwise frequency-aware elapsed periods
                 const matchingIdx = scheduleRows.reduce((best, r, idx) => {
-                    if (r.date && new Date(r.date) <= reportingDate) return idx;
+                    if (r.date && parseIsoDateUTC(r.date) <= reportingDate) return idx;
                     return best;
                 }, -1);
 
-                let rowData: ScheduleRow | undefined;
+                let resolvedIdx = 0;
                 if (matchingIdx >= 0) {
-                    rowData = scheduleRows[matchingIdx];
+                    resolvedIdx = matchingIdx;
                 } else if (commDate) {
                     const elapsed = computeElapsedPeriods(commDate, reportingDate, periodsPerYear);
-                    const idx = Math.min(Math.max(elapsed - 1, 0), scheduleRows.length - 1);
-                    rowData = scheduleRows[idx];
-                } else {
-                    rowData = scheduleRows[0];
+                    resolvedIdx = Math.min(Math.max(elapsed - 1, 0), scheduleRows.length - 1);
                 }
-
+                const rowData = scheduleRows[resolvedIdx];
+                matchedRowExcelNum = resolvedIdx + 2;
                 closingRou = rowData?.closingRou ?? 0;
                 closingLiab = rowData?.closingBalance ?? 0;
             }
         }
+
+        const totalLeaseInterest = scheduleRows.reduce((s, r) => s + safeNum(r.interest), 0);
+        const totalLeaseDep = scheduleRows.reduce((s, r) => s + safeNum(r.depreciation), 0);
+        const lastSchedRow = scheduleRows.length + 1;
+        const annualRateDec = safeNum(lease.discountRate) / 100;
+        const periodicRateFormula = ibrType === 'PERIOD_SPECIFIC'
+            ? `E${leadRowNum}`
+            : `(1+E${leadRowNum})^(1/${periodsPerYear})-1`;
 
         const lr = leadSheet.addRow({
             id: sanitizeExcelText(lease.id || `LSE-${(lIndex + 1).toString().padStart(3, '0')}`),
             title: safeTitle,
             commencement: commDate ? formatDdMmYyyy(commDate) : 'N/A',
             frequency: paymentFrequency,
-            rate: `${lease.discountRate}%`,
+            rate: annualRateDec,
+            periodicRate: { formula: periodicRateFormula, result: rateNum } as any,
             term: lease.termMonths,
             reportingDate: formatDdMmYyyy(reportingDateIso),
-            rou: closingRou,
-            liab: closingLiab,
+            rou: matchedRowExcelNum != null
+                ? ({ formula: `'${escapedTab}'!J${matchedRowExcelNum}`, result: closingRou } as any)
+                : 0,
+            liab: matchedRowExcelNum != null
+                ? ({ formula: `'${escapedTab}'!G${matchedRowExcelNum}`, result: closingLiab } as any)
+                : 0,
+            totalInterest: scheduleRows.length > 0
+                ? ({ formula: `SUM('${escapedTab}'!E2:E${lastSchedRow})`, result: Number(totalLeaseInterest.toFixed(2)) } as any)
+                : 0,
+            totalDep: scheduleRows.length > 0
+                ? ({ formula: `SUM('${escapedTab}'!I2:I${lastSchedRow})`, result: Number(totalLeaseDep.toFixed(2)) } as any)
+                : 0,
             link: 'Go to Working',
         });
 
-        const linkLeadCell = leadSheet.getCell(`J${lr.number}`);
-        const escapedTab = tabName.replace(/'/g, "''");
+        const linkLeadCell = leadSheet.getCell(`M${lr.number}`);
         linkLeadCell.value = {
             formula: `HYPERLINK("#'${escapedTab}'!A1","Go to Working")`,
             result: 'Go to Working',
@@ -691,8 +851,96 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         linkLeadCell.font = { color: { argb: 'FF2563EB' }, underline: true };
     });
 
-    ['H', 'I'].forEach(col => {
+    if (opts.leases.length > 0) {
+        const lastLeadRow = opts.leases.length + 1;
+        const leadTotalRow = leadSheet.addRow({
+            id: 'PORTFOLIO TOTAL',
+            title: `${opts.leases.length} Lease(s)`,
+            commencement: '',
+            frequency: '',
+            rate: '',
+            periodicRate: '',
+            term: '',
+            reportingDate: formatDdMmYyyy(reportingDateIso),
+            rou: { formula: `SUM(I2:I${lastLeadRow})` } as any,
+            liab: { formula: `SUM(J2:J${lastLeadRow})` } as any,
+            totalInterest: { formula: `SUM(K2:K${lastLeadRow})` } as any,
+            totalDep: { formula: `SUM(L2:L${lastLeadRow})` } as any,
+            link: 'Consolidated Schedule',
+        });
+        leadTotalRow.eachCell(cell => {
+            cell.font = { bold: true };
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+        });
+        const consLinkCell = leadSheet.getCell(`M${leadTotalRow.number}`);
+        consLinkCell.value = {
+            formula: `HYPERLINK("#'Consolidated Schedule'!A1","Open Consolidated")`,
+            result: 'Open Consolidated',
+        } as any;
+        consLinkCell.font = { bold: true, color: { argb: 'FF2563EB' }, underline: true };
+    }
+
+    leadSheet.getColumn('E').numFmt = '0.00%';
+    leadSheet.getColumn('F').numFmt = '0.000000%';
+    ['I', 'J', 'K', 'L'].forEach(col => {
         leadSheet.getColumn(col).numFmt = '#,##0.00';
+    });
+
+    // Populate Consolidated Schedule sheet in chronological order with live formulas referencing each lease tab
+    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const sortedMonths = Array.from(consolidatedByMonth.keys()).sort();
+    const buildSumRefFormula = (refs: Array<{ escapedTab: string; row: number }>, col: string) =>
+        refs.map(r => `'${r.escapedTab}'!${col}${r.row}`).join('+');
+
+    sortedMonths.forEach((mk) => {
+        const d = consolidatedByMonth.get(mk)!;
+        let displayMonth = mk;
+        const mMatch = mk.match(/^(\d{4})-(\d{2})$/);
+        if (mMatch) {
+            const mIdx = Number(mMatch[2]) - 1;
+            displayMonth = `${monthNames[mIdx] || mMatch[2]}-${mMatch[1]}`;
+        }
+        consolidatedSheet.addRow({
+            month: displayMonth,
+            opening: { formula: buildSumRefFormula(d.refs, 'C'), result: Number(d.opening.toFixed(2)) } as any,
+            payment: { formula: buildSumRefFormula(d.refs, 'D'), result: Number(d.payment.toFixed(2)) } as any,
+            interest: { formula: buildSumRefFormula(d.refs, 'E'), result: Number(d.interest.toFixed(2)) } as any,
+            principal: { formula: buildSumRefFormula(d.refs, 'F'), result: Number(d.principal.toFixed(2)) } as any,
+            closing: { formula: buildSumRefFormula(d.refs, 'G'), result: Number(d.closing.toFixed(2)) } as any,
+            openingRou: { formula: buildSumRefFormula(d.refs, 'H'), result: Number(d.openingRou.toFixed(2)) } as any,
+            depreciation: { formula: buildSumRefFormula(d.refs, 'I'), result: Number(d.depreciation.toFixed(2)) } as any,
+            closingRou: { formula: buildSumRefFormula(d.refs, 'J'), result: Number(d.closingRou.toFixed(2)) } as any,
+        });
+    });
+    if (sortedMonths.length > 0) {
+        const lastDataRow = sortedMonths.length + 1;
+        const totRow = consolidatedSheet.addRow({
+            month: 'TOTAL',
+            opening: '',
+            payment: { formula: `SUM(C2:C${lastDataRow})` } as any,
+            interest: { formula: `SUM(D2:D${lastDataRow})` } as any,
+            principal: { formula: `SUM(E2:E${lastDataRow})` } as any,
+            closing: '',
+            openingRou: '',
+            depreciation: { formula: `SUM(H2:H${lastDataRow})` } as any,
+            closingRou: '',
+        });
+        totRow.eachCell(cell => {
+            cell.font = { bold: true };
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+        });
+    }
+    consolidatedSheet.addRow([]);
+    const backRow = consolidatedSheet.addRow(['Back to Lead Sheet']);
+    const backCell = consolidatedSheet.getCell(`A${backRow.number}`);
+    backCell.value = {
+        formula: `HYPERLINK("#'Lead Sheet'!A1","Back to Lead Sheet")`,
+        result: 'Back to Lead Sheet',
+    } as any;
+    backCell.font = { color: { argb: 'FF2563EB' }, underline: true };
+
+    ['B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'].forEach(col => {
+        consolidatedSheet.getColumn(col).numFmt = '#,##0.00';
     });
 
     const buffer = await workbook.xlsx.writeBuffer();

@@ -465,15 +465,18 @@ test('14. Excel Export embeds compound-equivalent rate matching engine (no simpl
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(Buffer.from(buf) as any);
     const summary = wb.getWorksheet('Summary')!;
-    const schedSheet = wb.getWorksheet('Amortization Schedule')!;
+    const schedSheet = wb.getWorksheet('Amortisation Schedule')!;
 
     // Verify formula-injection neutralization
     assert.ok(String(summary.getCell('B2').value).startsWith("'="));
-    // Verify embedded periodic rate equals compound rate (0.00948879...), NOT simple 0.01
+    // Verify B9 Periodic Rate formula evaluates to compound rate (0.00948879...), NOT simple 0.01
     const expectedCompound = computePeriodicRate(12, 12, 'ANNUALISED').toNumber();
-    assert.ok(Math.abs(Number(summary.getCell('B9').value) - expectedCompound) < 1e-8);
+    const b9Val = summary.getCell('B9').value as { formula: string; result: number };
+    assert.ok(b9Val.formula.includes('(1+B8)^(1/12)-1'));
+    assert.ok(Math.abs(Number(b9Val.result) - expectedCompound) < 1e-8);
+    // Verify Schedule E2 links dynamically to Summary!$B$9
     const formulaObj = schedSheet.getCell('E2').value as { formula: string; result: number };
-    assert.ok(formulaObj.formula.includes(String(expectedCompound)));
+    assert.ok(formulaObj.formula.includes('Summary!$B$9'));
 });
 
 test('15. Live Fastify HTTP Endpoints End-to-End Integration (inject)', async () => {
@@ -896,9 +899,203 @@ test('19. Complex Multi-Slab Advance Lease (01-04-2019 to 31-12-2027), Rent Holi
     assert.equal(expRes.statusCode, 200);
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(expRes.rawPayload as any);
-    const sched = wb.getWorksheet('Amortization Schedule')!;
+    const sched = wb.getWorksheet('Amortisation Schedule')!;
     assert.equal(sched.getCell('B2').value, '01-04-2019');
     assert.equal(sched.getCell('B106').value, '01-12-2027');
+    // Verify Period 1 Advance formula uses C2*Summary!$B$9 and F2 = -E2 (no Day-0 double deduction)
+    const e2 = sched.getCell('E2').value as { formula: string; result: number };
+    const f2 = sched.getCell('F2').value as { formula: string; result: number };
+    assert.ok(e2.formula.includes('C2*Summary!$B$9'));
+    assert.equal(f2.formula, '-E2');
+
+    await app.close();
+});
+
+test('20. 200+ Lease 2-Sheet Smart Excel Template -> Parse -> Bulk Calculate Round-Trip', async () => {
+    const app = buildServer();
+
+    // 20a. Download 2-sheet Excel template
+    const tplRes = await app.inject({ method: 'GET', url: '/api/leases/bulk-template' });
+    assert.equal(tplRes.statusCode, 200);
+    assert.ok(tplRes.rawPayload.length > 1000);
+
+    // 20b. Parse the downloaded Excel template back through /api/leases/bulk-parse
+    const parseRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/bulk-parse',
+        payload: {
+            fileName: 'Fintools_200Plus_Lease_Template.xlsx',
+            fileBase64: tplRes.rawPayload.toString('base64'),
+        },
+    });
+    assert.equal(parseRes.statusCode, 200);
+    const parsed = parseRes.json();
+    assert.equal(parsed.count, 3);
+    assert.equal(parsed.slabCount, 4);
+    assert.equal(parsed.warnings.length, 0);
+    assert.equal(parsed.leases[0].rentSlabs.length, 4);
+
+    // 20c. Bulk calculate all parsed leases
+    const calcRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/bulk-calculate',
+        payload: { leases: parsed.leases },
+    });
+    assert.equal(calcRes.statusCode, 200);
+    const calcBody = calcRes.json();
+    assert.equal(calcBody.count, 3);
+
+    const multiSlab = calcBody.results[0];
+    assert.equal(multiSlab.status, 'success');
+    assert.equal(multiSlab.termMonths, 105);
+    assert.equal(multiSlab.schedule.length, 105);
+    assert.equal(multiSlab.schedule[0].payment, 139475);
+    assert.equal(multiSlab.schedule[31].payment, 160396);
+    assert.equal(multiSlab.schedule[104].date, '2027-12-01');
+    assert.equal(multiSlab.schedule[104].payment, 212124);
+    assert.equal(multiSlab.schedule[104].closingBalance, 0);
+
+    // 20d. Consolidated Portfolio Excel links Lead Sheet <-> Individual Lease Tabs <-> Consolidated Schedule
+    const portRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/portfolio-export',
+        payload: {
+            reportingDate: '2026-03-31',
+            leases: calcBody.results.map((r: any, idx: number) => ({
+                id: `LSE-00${idx + 1}`,
+                title: r.title,
+                commencementDate: r.commencementDate,
+                paymentFrequency: r.paymentFrequency,
+                paymentTiming: r.paymentTiming,
+                ibrType: r.ibrType,
+                termMonths: r.termMonths,
+                monthlyPayment: r.monthlyPayment,
+                discountRate: r.discountRate,
+                initialLiability: r.initialLiability,
+                initialROU: r.initialROU,
+                schedule: r.schedule,
+            })),
+        },
+    });
+    assert.equal(portRes.statusCode, 200);
+    const pWb = new ExcelJS.Workbook();
+    await pWb.xlsx.load(portRes.rawPayload as any);
+    const lead = pWb.getWorksheet('Lead Sheet')!;
+    const cons = pWb.getWorksheet('Consolidated Schedule')!;
+    const lease1Tab = pWb.worksheets[2];
+    // Lead Sheet Total Interest (K2) links to Lease 1 tab SUM(E2:E106)
+    const leadIntFormula = (lead.getCell('K2').value as any)?.formula as string;
+    assert.ok(leadIntFormula && leadIntFormula.includes('SUM(') && leadIntFormula.includes('!E2:E106'));
+    // Lease 1 Interest cell (E2) links back to Lead Sheet Effective Periodic Rate ($F$2)
+    const lease1IntFormula = (lease1Tab.getCell('E2').value as any)?.formula as string;
+    assert.ok(lease1IntFormula && lease1IntFormula.includes("'Lead Sheet'!$F$2"));
+    // Consolidated Schedule Interest cell (D2) links to Lease 1 tab (!E2)
+    const consIntFormula = (cons.getCell('D2').value as any)?.formula as string;
+    assert.ok(consIntFormula && consIntFormula.includes('!E2'));
+
+    await app.close();
+});
+
+test('21. Forensic Audit Regressions: GL Advance Non-Double-Count, Modification BEGINNING Dates, Reporting Recon & Terminated ROU Derecognition', async () => {
+    const app = buildServer();
+
+    // 21a. Advance-adjusted periods Day-1 GL JE must balance to ₹0.00
+    const advCalc = await app.inject({
+        method: 'POST',
+        url: '/api/leases/calculate',
+        payload: {
+            title: 'Advance Adjusted Check',
+            commencementDate: '01-04-2026',
+            leaseTermMonths: 24,
+            monthlyPayment: 100000,
+            initialDiscountRate: 9,
+            paymentTiming: 'END',
+            advanceAdjustedPeriods: 2,
+            includeJournals: true,
+        },
+    });
+    assert.equal(advCalc.statusCode, 200);
+    const advBody = advCalc.json().data;
+    assert.equal(advBody.journals.initialRecognition.isBalanced, true);
+
+    // 21b. BEGINNING lease GL Journals must NOT double-credit Bank and GL Liability must close to ₹0.00
+    const begCalc = await app.inject({
+        method: 'POST',
+        url: '/api/leases/calculate',
+        payload: {
+            title: 'Advance GL Check',
+            commencementDate: '01-06-2026',
+            leaseTermMonths: 36,
+            monthlyPayment: 100000,
+            initialDiscountRate: 8,
+            paymentTiming: 'BEGINNING',
+            includeJournals: true,
+        },
+    });
+    assert.equal(begCalc.statusCode, 200);
+    const begBody = begCalc.json().data;
+    const allJes = [begBody.journals.initialRecognition, ...begBody.journals.periodic];
+    let bankCr = 0;
+    let liabNetCr = 0;
+    for (const je of allJes) {
+        assert.equal(je.isBalanced, true);
+        for (const l of je.lines) {
+            if (String(l.account).includes('Bank')) bankCr += Number(l.credit || 0);
+            if (l.account === 'Lease Liability') liabNetCr += Number(l.credit || 0) - Number(l.debit || 0);
+        }
+    }
+    assert.ok(Math.abs(bankCr - 3600000) < 0.05);
+    assert.ok(Math.abs(liabNetCr) < 0.5);
+
+    // 21c. Day-2 Modification on BEGINNING lease must NOT duplicate Period k-1 date
+    const modRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/modify',
+        payload: {
+            effectivePeriod: 7,
+            currentSchedule: begBody.schedule,
+            newRemainingCashFlows: Array(30).fill(110000),
+            revisedDiscountRate: 9,
+            originalDiscountRate: 8,
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'BEGINNING',
+        },
+    });
+    assert.equal(modRes.statusCode, 200);
+    const modData = modRes.json().data;
+    const frozenLast = modData.frozenHistoricalSchedule[5].date;
+    const prospFirst = modData.newProspectiveSchedule[0].date;
+    assert.equal(frozenLast, '2026-11-01');
+    assert.equal(prospFirst, '2026-12-01');
+
+    // 21d. Reporting Liability Recon on new BEGINNING lease must reconcile to ₹0.00
+    const repRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/reporting',
+        payload: {
+            periodStartDate: '01-04-2026',
+            reportingDate: '31-03-2027',
+            leases: [
+                {
+                    id: 'L-ADV',
+                    title: 'Advance GL Check',
+                    scope: 'PROPERTY',
+                    commencementDate: '2026-06-01',
+                    termMonths: 36,
+                    monthlyPayment: 100000,
+                    discountRate: 8,
+                    initialLiability: begBody.summary.initialLiability,
+                    initialROU: begBody.summary.initialROU,
+                    status: 'ACTIVE',
+                    schedule: begBody.schedule,
+                },
+            ],
+        },
+    });
+    assert.equal(repRes.statusCode, 200);
+    const lr = repRes.json().data.summary.liabilityReconciliation;
+    const reconClose = lr.openingLiability + lr.additions + lr.interestAccretion - lr.cashPayments;
+    assert.ok(Math.abs(reconClose - lr.closingLiability) <= 0.05);
 
     await app.close();
 });

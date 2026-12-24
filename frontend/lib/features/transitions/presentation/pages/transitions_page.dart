@@ -183,7 +183,7 @@ class _TransitionsPageState extends ConsumerState<TransitionsPage> {
       discountRate: ibr,
       initialLiability: (r['leaseLiability'] as num).toDouble(),
       initialROU: (r['rouAsset'] as num).toDouble(),
-      commencementDate: DateTime.tryParse(_transDateCtrl.text),
+      commencementDate: parseFlexibleDate(_transDateCtrl.text),
       status: 'ACTIVE',
       schedule: schedule,
     );

@@ -138,6 +138,17 @@ model Lease {
   nonLeaseComponent               Decimal?  @db.Decimal(19, 4)
   combineNonLeaseComponents       Boolean   @default(false)
   nonRecoverableGstRate           Decimal?  @db.Decimal(5, 2)
+  gstRate                         Decimal?  @db.Decimal(5, 2)
+  tdsRate                         Decimal?  @db.Decimal(5, 2)
+
+  // Complex Lease Terms & Counterparties
+  possessionDate                  DateTime?
+  advanceAdjustedPeriods          Int       @default(0)
+  proRataBrokenPeriods            Boolean   @default(true)
+  rentSlabsJson                   String?
+  modificationHistoryJson         String?
+  lessee                          String?
+  lessor                          String?
 
   // Options & Recognition Exemptions (Ind AS 116.5–8, 18, 27, 32)
   extensionMonths                 Int?

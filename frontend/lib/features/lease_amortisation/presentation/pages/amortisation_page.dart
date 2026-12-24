@@ -4,6 +4,7 @@ import 'package:intl/intl.dart';
 import '../../../../core/utils/formatters.dart';
 import '../../../../core/widgets/responsive_widgets.dart';
 import '../../../../core/providers/notifications_provider.dart';
+import '../../../../core/providers/user_provider.dart';
 import '../../../audit/data/audit_service.dart';
 import '../../../lease_contracts/data/lease_api_service.dart';
 import '../../../lease_contracts/data/lease_contract_model.dart';
@@ -20,14 +21,58 @@ class AmortisationPage extends ConsumerStatefulWidget {
 class _AmortisationPageState extends ConsumerState<AmortisationPage> {
   final Map<String, bool> _selectedLeases = {};
   String _filterScope = 'ALL';
+  String _selectedFy = 'ALL'; // 'ALL' or 'FY 2026-27'
   bool _showROU = true;
   bool _exactFigures = true;
 
   final _exactFmt = NumberFormat('#,##,##0.00', 'en_IN');
 
+  int _fyStartMonth(String fyStartSetting) {
+    if (fyStartSetting.startsWith('January')) return 1;
+    if (fyStartSetting.startsWith('July')) return 7;
+    return 4;
+  }
+
+  String _fyForMonthKey(String mk, int fyStartMonth) {
+    final m = RegExp(r'^(\d{4})-(\d{2})$').firstMatch(mk);
+    if (m == null) return 'Other';
+    final y = int.parse(m.group(1)!);
+    final mo = int.parse(m.group(2)!);
+    if (fyStartMonth == 1) {
+      return 'CY $y';
+    }
+    final startY = mo >= fyStartMonth ? y : y - 1;
+    final endShort = ((startY + 1) % 100).toString().padLeft(2, '0');
+    return 'FY $startY-$endShort';
+  }
+
+  List<String> _collectAvailableFys(
+    List<LeaseContractModel> selectedContracts,
+    int fyStartMonth,
+  ) {
+    final months = <String>{};
+    for (final c in selectedContracts) {
+      for (final row in c.schedule) {
+        final rawDate = row['date']?.toString();
+        if (rawDate != null && rawDate.length >= 7) {
+          months.add(rawDate.substring(0, 7));
+        }
+      }
+    }
+    final sorted = months.toList()..sort();
+    final fys = <String>[];
+    for (final mk in sorted) {
+      final fy = _fyForMonthKey(mk, fyStartMonth);
+      if (fy != 'Other' && !fys.contains(fy)) fys.add(fy);
+    }
+    return fys;
+  }
+
   @override
   Widget build(BuildContext context) {
     final contracts = ref.watch(leaseContractsProvider);
+    final user = ref.watch(userProfileProvider);
+    final fyStartMonth = _fyStartMonth(user.financialYearStart);
 
     // Auto-select the first contract if none are selected yet so the schedule
     // displays immediately instead of showing an empty screen.
@@ -47,6 +92,10 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
     final selectedContracts = filteredContracts
         .where((c) => _selectedLeases[c.id] == true)
         .toList();
+    final availableFys = _collectAvailableFys(selectedContracts, fyStartMonth);
+    final activeFy = (_selectedFy != 'ALL' && availableFys.contains(_selectedFy))
+        ? _selectedFy
+        : 'ALL';
 
     if (selectedContracts.isNotEmpty &&
         !ref.read(onboardingProgressProvider).scheduleReviewed) {
@@ -146,6 +195,41 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                 selectedColor: const Color(0xFFECFDF5),
                 checkmarkColor: const Color(0xFF059669),
               ),
+              if (availableFys.isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    border: Border.all(
+                      color: activeFy == 'ALL'
+                          ? const Color(0xFFE2E8F0)
+                          : const Color(0xFF4F46E5),
+                    ),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: DropdownButton<String>(
+                    value: activeFy,
+                    underline: const SizedBox(),
+                    items: [
+                      const DropdownMenuItem(
+                        value: 'ALL',
+                        child: Text('Period: All Years'),
+                      ),
+                      ...availableFys.map(
+                        (fy) => DropdownMenuItem(
+                          value: fy,
+                          child: Text('Period: $fy'),
+                        ),
+                      ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setState(() => _selectedFy = v);
+                    },
+                  ),
+                ),
             ],
           ),
 
@@ -175,18 +259,59 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
             _buildSelectPrompt()
           else ...[
             // ─── Summary Cards ────────────────
-            _buildSummaryCards(selectedContracts),
+            _buildSummaryCards(selectedContracts, activeFy, fyStartMonth),
             const SizedBox(height: 24),
             // ─── Schedule Tables ───────────────
-            if (selectedContracts.length == 1)
+            if (selectedContracts.length == 1) ...[
               Padding(
                 padding: const EdgeInsets.only(bottom: 24),
-                child: _buildScheduleTable(selectedContracts.first),
-              )
-            else
+                child: _buildScheduleTable(
+                  selectedContracts.first,
+                  activeFy,
+                  fyStartMonth,
+                ),
+              ),
+              if (selectedContracts.first.securityDepositSchedule.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 24),
+                  child: _buildAuxiliaryScheduleCard(
+                    title: 'Security Deposit Unwinding Schedule (Ind AS 109)',
+                    subtitle:
+                        'Effective interest income unwinding from fair value PV back to refundable nominal deposit.',
+                    rows: selectedContracts.first.securityDepositSchedule,
+                    openingKey: 'openingAsset',
+                    incomeOrCostKey: 'interestIncome',
+                    closingKey: 'closingAsset',
+                    openingLabel: 'Opening Asset',
+                    middleLabel: 'Interest Income',
+                    closingLabel: 'Closing Asset',
+                    accentColor: const Color(0xFF0EA5E9),
+                  ),
+                ),
+              if (selectedContracts.first.restorationSchedule.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 24),
+                  child: _buildAuxiliaryScheduleCard(
+                    title: 'Restoration Provision Unwinding Schedule (Ind AS 37)',
+                    subtitle:
+                        'Discount unwinding of estimated dismantling/restoration obligation over lease term.',
+                    rows: selectedContracts.first.restorationSchedule,
+                    openingKey: 'openingProvision',
+                    incomeOrCostKey: 'financeCost',
+                    closingKey: 'closingProvision',
+                    openingLabel: 'Opening Provision',
+                    middleLabel: 'Finance Cost',
+                    closingLabel: 'Closing Provision',
+                    accentColor: const Color(0xFFF59E0B),
+                  ),
+                ),
+            ] else
               Padding(
                 padding: const EdgeInsets.only(bottom: 24),
-                child: _buildAggregatedScheduleTable(selectedContracts),
+                child: _buildAggregatedScheduleTable(
+                  selectedContracts,
+                  fyStartMonth,
+                ),
               ),
           ],
         ],
@@ -251,24 +376,53 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
     );
   }
 
-  Widget _buildSummaryCards(List<LeaseContractModel> selectedContracts) {
-    double totalInitialLiability = 0;
-    double totalInitialROU = 0;
+  Widget _buildSummaryCards(
+    List<LeaseContractModel> selectedContracts,
+    String activeFy,
+    int fyStartMonth,
+  ) {
+    double totalOpeningLiability = 0;
+    double totalOpeningROU = 0;
     double totalInterest = 0;
     double totalDepreciation = 0;
+    final isFiltered = activeFy != 'ALL';
 
     for (var c in selectedContracts) {
-      totalInitialLiability += c.initialLiability;
-      totalInitialROU += c.initialROU;
-      totalInterest += c.schedule.fold<double>(
-        0,
-        (s, r) => s + ((r['interest'] as num?) ?? 0).toDouble(),
-      );
-      totalDepreciation += c.schedule.fold<double>(
-        0,
-        (s, r) => s + ((r['depreciation'] as num?) ?? 0).toDouble(),
-      );
+      if (!isFiltered) {
+        totalOpeningLiability += c.initialLiability;
+        totalOpeningROU += c.initialROU;
+        totalInterest += c.schedule.fold<double>(
+          0,
+          (s, r) => s + ((r['interest'] as num?) ?? 0).toDouble(),
+        );
+        totalDepreciation += c.schedule.fold<double>(
+          0,
+          (s, r) => s + ((r['depreciation'] as num?) ?? 0).toDouble(),
+        );
+      } else {
+        final fyRows = c.schedule.where((r) {
+          final d = r['date']?.toString();
+          if (d == null || d.length < 7) return false;
+          return _fyForMonthKey(d.substring(0, 7), fyStartMonth) == activeFy;
+        }).toList();
+        if (fyRows.isNotEmpty) {
+          totalOpeningLiability +=
+              ((fyRows.first['openingBalance'] as num?) ?? 0).toDouble();
+          totalOpeningROU +=
+              ((fyRows.first['openingRou'] as num?) ?? 0).toDouble();
+          totalInterest += fyRows.fold<double>(
+            0,
+            (s, r) => s + ((r['interest'] as num?) ?? 0).toDouble(),
+          );
+          totalDepreciation += fyRows.fold<double>(
+            0,
+            (s, r) => s + ((r['depreciation'] as num?) ?? 0).toDouble(),
+          );
+        }
+      }
     }
+
+    final scopeSuffix = isFiltered ? ' ($activeFy)' : ' (All Years)';
 
     return ResponsiveGrid(
       desktopCols: 4,
@@ -276,25 +430,25 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
       mobileCols: 1,
       children: [
         _kpi(
-          'Total Opening Liability',
-          '₹${_fmt(totalInitialLiability)}',
+          isFiltered ? 'Opening Liability$scopeSuffix' : 'Total Opening Liability',
+          '₹${_fmt(totalOpeningLiability)}',
           Icons.account_balance,
           const Color(0xFF4F46E5),
         ),
         _kpi(
-          'Total Interest Exp',
+          'Interest Exp$scopeSuffix',
           '₹${_fmt(totalInterest)}',
           Icons.show_chart,
           const Color(0xFFF59E0B),
         ),
         _kpi(
-          'Total Initial ROU',
-          '₹${_fmt(totalInitialROU)}',
+          isFiltered ? 'Opening ROU$scopeSuffix' : 'Total Initial ROU',
+          '₹${_fmt(totalOpeningROU)}',
           Icons.real_estate_agent,
           const Color(0xFF8B5CF6),
         ),
         _kpi(
-          'Total Depreciation',
+          'Depreciation$scopeSuffix',
           '₹${_fmt(totalDepreciation)}',
           Icons.trending_down,
           const Color(0xFF10B981),
@@ -345,7 +499,11 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
     );
   }
 
-  Widget _buildScheduleTable(LeaseContractModel c) {
+  Widget _buildScheduleTable(
+    LeaseContractModel c,
+    String activeFy,
+    int fyStartMonth,
+  ) {
     final modByPeriod = <int, LeaseModificationRecord>{};
     for (final m in c.modificationHistory) {
       modByPeriod[m.effectivePeriod] = m;
@@ -437,6 +595,15 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
         detectedSummaries.add(
           'Effective $modDate (P$periodNum): $reasonText · Liab Remeas. ${_signedAmt(liabAdj)} · ROU Remeas. ${_signedAmt(rouAdj)} · P$periodNum Interest ₹${_fmt(interest)}, Principal ₹${_fmt(principal)}, Dep. ₹${_fmt(depreciation)}',
         );
+      }
+
+      if (activeFy != 'ALL') {
+        final rawD = row['date']?.toString();
+        if (rawD == null ||
+            rawD.length < 7 ||
+            _fyForMonthKey(rawD.substring(0, 7), fyStartMonth) != activeFy) {
+          continue;
+        }
       }
 
       final dateLabel = row['date'] != null
@@ -844,10 +1011,96 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
   String _signedAmt(double v) =>
       '${v >= 0 ? '+' : '-'}₹${_fmt(v.abs())}';
 
-  Widget _buildAggregatedScheduleTable(List<LeaseContractModel> contracts) {
+  Widget _buildAuxiliaryScheduleCard({
+    required String title,
+    required String subtitle,
+    required List<Map<String, dynamic>> rows,
+    required String openingKey,
+    required String incomeOrCostKey,
+    required String closingKey,
+    required String openingLabel,
+    required String middleLabel,
+    required String closingLabel,
+    required Color accentColor,
+  }) {
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: ExpansionTile(
+        tilePadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 6),
+        title: Text(
+          '$title (${rows.length} periods)',
+          style: const TextStyle(
+            fontSize: 15,
+            fontWeight: FontWeight.w600,
+            color: Color(0xFF0F172A),
+          ),
+        ),
+        subtitle: Text(
+          subtitle,
+          style: const TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+        ),
+        children: [
+          const Divider(height: 1, color: Color(0xFFE2E8F0)),
+          ScrollableDataTable(
+            child: DataTable(
+              headingRowColor: WidgetStateProperty.all(const Color(0xFFF8FAFC)),
+              columns: [
+                const DataColumn(label: Text('Date / Period')),
+                DataColumn(label: Text(openingLabel), numeric: true),
+                DataColumn(label: Text(middleLabel), numeric: true),
+                DataColumn(label: Text(closingLabel), numeric: true),
+              ],
+              rows: rows.map((r) {
+                final p = r['period'] ?? '';
+                final d = r['date'] != null
+                    ? '${formatDateStrDdMmYyyy(r['date'])} (P$p)'
+                    : 'Period $p';
+                return DataRow(
+                  cells: [
+                    DataCell(Text(d)),
+                    DataCell(
+                      Text(
+                        '₹${_fmt(((r[openingKey] as num?) ?? 0).toDouble())}',
+                      ),
+                    ),
+                    DataCell(
+                      Text(
+                        '₹${_fmt(((r[incomeOrCostKey] as num?) ?? 0).toDouble())}',
+                        style: TextStyle(
+                          color: accentColor,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    DataCell(
+                      Text(
+                        '₹${_fmt(((r[closingKey] as num?) ?? 0).toDouble())}',
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ],
+                );
+              }).toList(),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAggregatedScheduleTable(
+    List<LeaseContractModel> contracts,
+    int fyStartMonth,
+  ) {
     // Aggregate data by Calendar Month (YYYY-MM) while separating amendment
     // remeasurements cleanly into dedicated Liability & ROU Remeasurement columns.
     final Map<String, Map<String, double>> agg = {};
+    final Map<String, List<String>> activeLeasesByMonth = {};
     final Map<String, List<String>> modEventsByMonth = {};
     final Map<String, List<String>> newLeasesByMonth = {};
     bool hasAnyPortfolioMod = false;
@@ -873,6 +1126,7 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
             'revisedOpeningLiab': 0.0,
             'payment': 0.0,
             'interest': 0.0,
+            'principalReduction': 0.0,
             'closingBalance': 0.0,
             'carryOpeningRou': 0.0,
             'rouRemeas': 0.0,
@@ -886,6 +1140,9 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
         final revisedOpenRou = ((row['openingRou'] as num?) ?? 0).toDouble();
         final payment = ((row['payment'] as num?) ?? 0).toDouble();
         final interest = ((row['interest'] as num?) ?? 0).toDouble();
+        final principalRed =
+            ((row['principalReduction'] as num?)?.toDouble()) ??
+            (payment - interest);
         final closingLiab = ((row['closingBalance'] as num?) ?? 0).toDouble();
         final depreciation = ((row['depreciation'] as num?) ?? 0).toDouble();
         final closingRou = ((row['closingRou'] as num?) ?? 0).toDouble();
@@ -937,6 +1194,7 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
         final carryRou = isModPoint ? prevClosingRou : revisedOpenRou;
 
         final periodData = agg[bucketKey]!;
+        activeLeasesByMonth.putIfAbsent(bucketKey, () => []).add(c.title);
         periodData['carryOpeningLiab'] =
             periodData['carryOpeningLiab']! + carryLiab;
         periodData['liabRemeas'] = periodData['liabRemeas']! + liabAdj;
@@ -944,6 +1202,8 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
             periodData['revisedOpeningLiab']! + revisedOpenLiab;
         periodData['payment'] = periodData['payment']! + payment;
         periodData['interest'] = periodData['interest']! + interest;
+        periodData['principalReduction'] =
+            periodData['principalReduction']! + principalRed;
         periodData['closingBalance'] =
             periodData['closingBalance']! + closingLiab;
         periodData['carryOpeningRou'] =
@@ -956,6 +1216,23 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
 
     final sortedKeys = agg.keys.toList()..sort();
     final firstMonth = sortedKeys.isNotEmpty ? sortedKeys.first : '';
+
+    // Build dynamic Financial Year list honoring Workspace FY Start setting
+    String fyForMonthKey(String mk) => _fyForMonthKey(mk, fyStartMonth);
+
+    final availableFys = <String>[];
+    for (final k in sortedKeys) {
+      final fy = fyForMonthKey(k);
+      if (fy != 'Other' && !availableFys.contains(fy)) {
+        availableFys.add(fy);
+      }
+    }
+    final activeFy = (_selectedFy != 'ALL' && availableFys.contains(_selectedFy))
+        ? _selectedFy
+        : 'ALL';
+    final displayedKeys = activeFy == 'ALL'
+        ? sortedKeys
+        : sortedKeys.where((k) => fyForMonthKey(k) == activeFy).toList();
 
     return Container(
       width: double.infinity,
@@ -975,21 +1252,122 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
               spacing: 12,
               runSpacing: 6,
               children: [
-                const Text(
-                  'Calendar-Aligned Aggregated Portfolio Schedule',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF0F172A),
-                  ),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Calendar-Aligned Aggregated Portfolio Schedule',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${contracts.length} Leases Selected  •  Showing ${displayedKeys.length} of ${sortedKeys.length} months (${displayedKeys.isNotEmpty ? '${_formatMonthKey(displayedKeys.first)} → ${_formatMonthKey(displayedKeys.last)}' : 'None'})',
+                      style: const TextStyle(
+                        color: Color(0xFF64748B),
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ],
                 ),
-                Text(
-                  '${contracts.length} Leases Selected',
-                  style: const TextStyle(
-                    color: Color(0xFF64748B),
-                    fontSize: 13,
-                    fontWeight: FontWeight.w500,
-                  ),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (availableFys.isNotEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF8FAFC),
+                          border: Border.all(color: const Color(0xFFCBD5E1)),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: DropdownButton<String>(
+                          value: activeFy,
+                          underline: const SizedBox(),
+                          isDense: true,
+                          items: [
+                            const DropdownMenuItem(
+                              value: 'ALL',
+                              child: Text(
+                                'All Years (Full Timeline)',
+                                style: TextStyle(fontSize: 12.5),
+                              ),
+                            ),
+                            ...availableFys.map(
+                              (fy) => DropdownMenuItem(
+                                value: fy,
+                                child: Text(
+                                  fy,
+                                  style: const TextStyle(fontSize: 12.5),
+                                ),
+                              ),
+                            ),
+                          ],
+                          onChanged: (v) {
+                            if (v != null) setState(() => _selectedFy = v);
+                          },
+                        ),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        try {
+                          final todayIso = toIsoDateString(DateTime.now());
+                          await LeaseApiService.exportPortfolio(
+                            todayIso,
+                            contracts.map((c) => c.toApiMap()).toList(),
+                          );
+                          ref.read(notificationsProvider.notifier).notify(
+                            title: 'Consolidated Excel Exported',
+                            message:
+                                'Downloaded consolidated workbook with ${contracts.length} individual lease working tabs.',
+                            category: NotificationCategory.reports,
+                            severity: NotificationSeverity.success,
+                            actionRoute: '/amortisation',
+                            actionLabel: 'View schedules',
+                          );
+                          ref.read(auditServiceProvider).logEvent(
+                            action: 'Excel Exported',
+                            module: 'Amortisation',
+                            details:
+                                'Exported consolidated multi-lease Excel workbook for ${contracts.length} selected leases.',
+                          );
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  'Downloaded consolidated Excel with ${contracts.length} separate lease tabs',
+                                ),
+                                backgroundColor: const Color(0xFF10B981),
+                              ),
+                            );
+                          }
+                        } catch (e) {
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text('Excel export failed: $e'),
+                                backgroundColor: const Color(0xFFEF4444),
+                              ),
+                            );
+                          }
+                        }
+                      },
+                      icon: const Icon(Icons.download, size: 16),
+                      label: Text('Export Consolidated Excel (${contracts.length} Leases)'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFF3B82F6),
+                        side: const BorderSide(color: Color(0xFF3B82F6)),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -1083,6 +1461,7 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
               dataRowMaxHeight: 46,
               columns: [
                 const DataColumn(label: Text('Calendar Month')),
+                const DataColumn(label: Text('Active Leases')),
                 const DataColumn(label: Text('Total Opening')),
                 if (hasAnyPortfolioMod) ...[
                   const DataColumn(label: Text('Liab Remeas. (+/−)')),
@@ -1100,8 +1479,9 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                   const DataColumn(label: Text('Total ROU Closing')),
                 ],
               ],
-              rows: sortedKeys.map((monthKey) {
+              rows: displayedKeys.map((monthKey) {
                 final row = agg[monthKey]!;
+                final activeList = activeLeasesByMonth[monthKey] ?? const [];
                 final isAmendedMonth = modEventsByMonth.containsKey(monthKey);
                 final hasNewLease =
                     monthKey != firstMonth &&
@@ -1127,7 +1507,7 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Text(
-                            monthKey,
+                            _formatMonthKey(monthKey),
                             style: TextStyle(
                               fontWeight: FontWeight.w600,
                               color: isAmendedMonth
@@ -1178,6 +1558,33 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                             ),
                           ],
                         ],
+                      ),
+                    ),
+                    DataCell(
+                      Tooltip(
+                        message: activeList.join(', '),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: activeList.length == contracts.length
+                                ? const Color(0xFFECFDF5)
+                                : const Color(0xFFF1F5F9),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Text(
+                            '${activeList.length} of ${contracts.length}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: activeList.length == contracts.length
+                                  ? const Color(0xFF047857)
+                                  : const Color(0xFF475569),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                     DataCell(
@@ -1313,6 +1720,18 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
         ],
       ),
     );
+  }
+
+  String _formatMonthKey(String key) {
+    final m = RegExp(r'^(\d{4})-(\d{2})$').firstMatch(key);
+    if (m == null) return key;
+    const months = [
+      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+    ];
+    final idx = (int.tryParse(m.group(2)!) ?? 1) - 1;
+    if (idx < 0 || idx >= 12) return key;
+    return '${months[idx]}-${m.group(1)}';
   }
 
   String _fmt(double v) {

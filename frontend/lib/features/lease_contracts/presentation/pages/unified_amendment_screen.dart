@@ -201,7 +201,30 @@ class _UnifiedAmendmentScreenState
           ? widget.contract.discountRate
           : newIbr;
 
-      final newCashFlows = List<double>.filled(newRemainingPeriods, newRent);
+      // Preserve future rent slabs / escalations from the existing schedule when rent wasn't changed
+      final existingRemaining = widget.contract.schedule
+          .where((row) => ((row['period'] as num?)?.toInt() ?? 0) >= effPeriod)
+          .toList();
+      final rentWasChanged =
+          (_scenario == _ChangeScenario.rentChange ||
+              _scenario == _ChangeScenario.indexReset ||
+              _scenario == _ChangeScenario.spaceReduction ||
+              _scenario == _ChangeScenario.multipleChanges) &&
+          (newRent - widget.contract.monthlyPayment).abs() >= 0.01;
+      final List<double> newCashFlows;
+      if (!rentWasChanged && existingRemaining.isNotEmpty) {
+        final fallbackLast =
+            ((existingRemaining.last['payment'] as num?)?.toDouble() ?? newRent);
+        newCashFlows = List<double>.generate(newRemainingPeriods, (idx) {
+          if (idx < existingRemaining.length) {
+            return ((existingRemaining[idx]['payment'] as num?)?.toDouble() ??
+                newRent);
+          }
+          return fallbackLast;
+        });
+      } else {
+        newCashFlows = List<double>.filled(newRemainingPeriods, newRent);
+      }
 
       final res = await LeaseApiService.modifyLease(
         effectivePeriod: effPeriod,
@@ -649,28 +672,34 @@ class _UnifiedAmendmentScreenState
                   ),
                 ),
                 const SizedBox(height: 6),
-                if (rouAdj >= 0) ...[
+                if (rouAdj > 0)
                   Text(
                     'Dr  Right-of-Use (ROU) Asset        ${_inrFmt.format(rouAdj.abs())}',
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                   ),
-                  Text(
-                    'Cr  Lease Liability                 ${_inrFmt.format(deltaLiab.abs())}',
-                    style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
-                  ),
-                ] else ...[
+                if (deltaLiab < 0)
                   Text(
                     'Dr  Lease Liability                 ${_inrFmt.format(deltaLiab.abs())}',
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                   ),
+                if (gainLoss < -0.5)
+                  Text(
+                    'Dr  Loss on Lease Modification      ${_inrFmt.format(gainLoss.abs())}',
+                    style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                  ),
+                if (rouAdj < 0)
                   Text(
                     'Cr  Right-of-Use (ROU) Asset        ${_inrFmt.format(rouAdj.abs())}',
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                   ),
-                ],
-                if (gainLoss.abs() >= 1)
+                if (deltaLiab > 0)
                   Text(
-                    '${gainLoss >= 0 ? 'Cr  Gain' : 'Dr  Loss'} on Lease Modification       ${_inrFmt.format(gainLoss.abs())}',
+                    'Cr  Lease Liability                 ${_inrFmt.format(deltaLiab.abs())}',
+                    style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                  ),
+                if (gainLoss > 0.5)
+                  Text(
+                    'Cr  Gain on Lease Modification      ${_inrFmt.format(gainLoss.abs())}',
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                   ),
               ],

@@ -89,8 +89,11 @@ final appRouterProvider = Provider<GoRouter>((ref) {
           ),
           GoRoute(
             path: '/contracts',
-            pageBuilder: (context, state) =>
-                const NoTransitionPage(child: LeaseContractsPage()),
+            pageBuilder: (context, state) => NoTransitionPage(
+              child: LeaseContractsPage(
+                initialLeaseId: state.uri.queryParameters['leaseId'],
+              ),
+            ),
           ),
           GoRoute(
             path: '/amortisation',

@@ -294,7 +294,8 @@ class LeaseApiService {
 
     void writeVoucher(Map<String, dynamic> v) {
       final vType = v['voucherType'] ?? '';
-      final date = v['date'] ?? '';
+      final rawDate = v['date']?.toString() ?? '';
+      final date = rawDate.isNotEmpty ? formatDateStrDdMmYyyy(rawDate) : '';
       final period = v['period']?.toString() ?? '0';
       final lines = (v['lines'] as List?) ?? [];
       for (final raw in lines) {
@@ -324,7 +325,44 @@ class LeaseApiService {
     );
   }
 
-  /// Download a sample CSV template for bulk upload
+  /// Download the 2-Sheet Smart Excel Template (Leases + Rent_Slabs + Instructions) for 200+ leases
+  static Future<void> downloadBulkExcelTemplate() async {
+    final uri = Uri.parse('$baseUrl/bulk-template');
+    final response = await http.get(uri, headers: await authHeaders());
+    if (response.statusCode == 200) {
+      _triggerBrowserDownload(
+        response.bodyBytes,
+        'Fintools_200Plus_Lease_Template.xlsx',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      );
+    } else {
+      throw Exception('Template download failed: ${response.body}');
+    }
+  }
+
+  /// Parse a 2-sheet Excel workbook (.xlsx/.xls) or CSV into validated leases with linked rent slabs
+  static Future<Map<String, dynamic>> parseBulkWorkbook({
+    required String fileName,
+    String? fileBase64,
+    String? csvText,
+  }) async {
+    final uri = Uri.parse('$baseUrl/bulk-parse');
+    final response = await http.post(
+      uri,
+      headers: await authHeaders(),
+      body: jsonEncode({
+        'fileName': fileName,
+        if (fileBase64 != null) 'fileBase64': fileBase64,
+        if (csvText != null) 'csvText': csvText,
+      }),
+    );
+    if (response.statusCode == 200) {
+      return jsonDecode(response.body) as Map<String, dynamic>;
+    }
+    throw Exception('Parse error: ${response.body}');
+  }
+
+  /// Download a sample CSV template for bulk upload (legacy fallback)
   static void downloadTemplate() {
     const csv =
         'title,scope,vendor,commencementDate,paymentFrequency,paymentTiming,ibrType,leaseTermMonths,monthlyPayment,initialDiscountRate,escalationRate,rentFreePeriods,initialDirectCosts,leaseIncentives,restorationCosts,securityDeposit,modificationEffectivePeriod,revisedMonthlyPayment,revisedDiscountRate,scopeDecreasePercentage,impairmentAmount\n'
@@ -381,13 +419,19 @@ class LeaseApiService {
   /// Download Master Lead Sheet Portfolio Excel
   static Future<void> exportPortfolio(
     String reportingDate,
-    List<Map<String, dynamic>> leases,
-  ) async {
+    List<Map<String, dynamic>> leases, {
+    String? periodStartDate,
+  }) async {
     final uri = Uri.parse('$baseUrl/portfolio-export');
     final response = await http.post(
       uri,
       headers: await authHeaders(),
-      body: jsonEncode({'reportingDate': reportingDate, 'leases': leases}),
+      body: jsonEncode({
+        'reportingDate': reportingDate,
+        if (periodStartDate != null && periodStartDate.isNotEmpty)
+          'periodStartDate': periodStartDate,
+        'leases': leases,
+      }),
     );
     if (response.statusCode == 200) {
       _triggerBrowserDownload(

@@ -85,6 +85,13 @@ export interface LeaseForReporting {
     subleaseIncomeForPeriod?: number;
     impairmentForPeriod?: number;
     modificationAdjustmentForPeriod?: number;
+    modificationHistory?: Array<{
+        effectiveDate?: string;
+        effectivePeriod?: number;
+        previousLiability?: number;
+        newLiability?: number;
+        rouAdjustment?: number;
+    }>;
     schedule: ScheduleRow[];
 }
 
@@ -217,6 +224,30 @@ export function generateReportingSnapshot(
         ? weightedIbrNum.dividedBy(weightDenom).toDecimalPlaces(2).toNumber()
         : 0;
 
+    // Helper: extract ROU & Liability modification adjustments inside [periodStart, repDate]
+    const getModificationDeltasInRange = (leaseOrig: LeaseForReporting | undefined): { rouDelta: number; liabDelta: number } => {
+        if (!leaseOrig) return { rouDelta: 0, liabDelta: 0 };
+        if (leaseOrig.modificationAdjustmentForPeriod != null && leaseOrig.modificationAdjustmentForPeriod !== 0) {
+            return {
+                rouDelta: leaseOrig.modificationAdjustmentForPeriod,
+                liabDelta: leaseOrig.modificationAdjustmentForPeriod,
+            };
+        }
+        const mods = leaseOrig.modificationHistory || [];
+        let rouDelta = 0;
+        let liabDelta = 0;
+        for (const m of mods) {
+            if (!m || !m.effectiveDate) continue;
+            const md = parseIsoDateUTC(m.effectiveDate);
+            const inRange = periodStart ? (md >= periodStart && md <= repDate) : (md.getUTCFullYear() === repDate.getUTCFullYear() && md.getUTCMonth() === repDate.getUTCMonth());
+            if (inRange) {
+                rouDelta += Number(m.rouAdjustment || 0);
+                liabDelta += Number(m.newLiability || 0) - Number(m.previousLiability || 0);
+            }
+        }
+        return { rouDelta: round2(rouDelta), liabDelta: round2(liabDelta) };
+    };
+
     // ROU Asset Roll-Forward grouped by Asset Class (Ind AS 116.53(a), (h), (j) & Schedule III)
     const classMap = new Map<string, AssetClassRollForward>();
     for (const d of leaseDetails) {
@@ -245,9 +276,16 @@ export function generateReportingSnapshot(
         } else {
             bucket.openingRou = round2(bucket.openingRou + d.openingROU);
         }
-        bucket.modifications = round2(bucket.modifications + (leaseOrig?.modificationAdjustmentForPeriod || 0));
+        const modDeltas = getModificationDeltasInRange(leaseOrig);
+        bucket.modifications = round2(bucket.modifications + modDeltas.rouDelta);
         bucket.depreciationForPeriod = round2(bucket.depreciationForPeriod + d.depreciationForPeriod);
         bucket.impairmentForPeriod = round2(bucket.impairmentForPeriod + (leaseOrig?.impairmentForPeriod || 0));
+
+        // Capture ROU derecognition on early termination inside reporting range
+        const termRow = (leaseOrig?.schedule || []).find(r => r.isTerminationRow && isRowInRange(r, repDate, periodStart));
+        if (termRow) {
+            bucket.derecognitions = round2(bucket.derecognitions + (termRow.openingRou || 0));
+        }
         bucket.closingRou = round2(bucket.closingRou + d.closingROU);
     }
 
@@ -257,6 +295,7 @@ export function generateReportingSnapshot(
     let liabModifications = new Decimal(0);
     let liabFx = new Decimal(0);
     let liabTerminations = new Decimal(0);
+    let day0AdvanceExcludedPayments = new Decimal(0);
 
     for (const d of leaseDetails) {
         if (d.isExempt || d.isNotYetCommenced) continue;
@@ -267,13 +306,27 @@ export function generateReportingSnapshot(
         } else {
             liabOpening = liabOpening.plus(d.openingLiability);
         }
-        liabModifications = liabModifications.plus(leaseOrig?.modificationAdjustmentForPeriod || 0);
-        const fxSum = (leaseOrig?.schedule || [])
+        const modDeltas = getModificationDeltasInRange(leaseOrig);
+        liabModifications = liabModifications.plus(modDeltas.liabDelta);
+        const schedRows = leaseOrig?.schedule || [];
+        const fxSum = schedRows
             .filter(r => isRowInRange(r, repDate, periodStart))
             .reduce((acc, r) => acc.plus(r.exchangeDifference || 0), new Decimal(0));
         liabFx = liabFx.plus(fxSum);
 
-        const termRow = (leaseOrig?.schedule || []).find(r => r.isTerminationRow && isRowInRange(r, repDate, periodStart));
+        // Ind AS 116.26: Period 1 Day-0 advance payment is excluded from initialLiability (capitalized directly to ROU),
+        // so it must not be deducted again from Liability in the Ind AS 7.44A movement reconciliation.
+        if (schedRows.length > 0 && isRowInRange(schedRows[0], repDate, periodStart)) {
+            const r0 = schedRows[0];
+            const isDay0Excluded =
+                (r0.payment || 0) > 0 &&
+                Math.abs(((r0.openingBalance || 0) + (r0.interest || 0)) - (r0.closingBalance || 0)) < 0.5;
+            if (isDay0Excluded) {
+                day0AdvanceExcludedPayments = day0AdvanceExcludedPayments.plus(r0.payment || 0);
+            }
+        }
+
+        const termRow = schedRows.find(r => r.isTerminationRow && isRowInRange(r, repDate, periodStart));
         if (termRow) {
             liabTerminations = liabTerminations.plus(termRow.openingBalance || 0);
         }
@@ -281,6 +334,10 @@ export function generateReportingSnapshot(
 
     const totalInterestForPeriod = sum(leaseDetails.map(d => d.interestForPeriod));
     const totalPaymentForPeriod = sum(leaseDetails.map(d => d.paymentForPeriod));
+    const totalLiabilityCashPayments = new Decimal(totalPaymentForPeriod)
+        .minus(day0AdvanceExcludedPayments)
+        .toDecimalPlaces(2)
+        .toNumber();
     const totalPrincipalPaid = sum(leaseDetails.map(d => d.principalPaidForPeriod));
     const totalShortTermLeaseExpense = sum(leaseDetails.map(d => d.shortTermLeaseExpense));
     const totalLowValueLeaseExpense = sum(leaseDetails.map(d => d.lowValueLeaseExpense));
@@ -342,7 +399,7 @@ export function generateReportingSnapshot(
             interestAccretion: totalInterestForPeriod,
             modifications: liabModifications.toDecimalPlaces(2).toNumber(),
             fxTranslationDifference: liabFx.toDecimalPlaces(2).toNumber(),
-            cashPayments: totalPaymentForPeriod,
+            cashPayments: totalLiabilityCashPayments,
             terminationsDerecognized: liabTerminations.toDecimalPlaces(2).toNumber(),
             closingLiability: totalClosingLiability,
         },

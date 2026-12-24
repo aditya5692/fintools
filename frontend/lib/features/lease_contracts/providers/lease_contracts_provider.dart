@@ -147,11 +147,42 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
               };
             }).toList();
 
+            List<RentSlabModel> parsedSlabs = const [];
+            if (map['rentSlabsJson'] != null &&
+                map['rentSlabsJson'].toString().isNotEmpty) {
+              try {
+                final slabList = jsonDecode(map['rentSlabsJson'].toString()) as List;
+                parsedSlabs = slabList
+                    .map(
+                      (s) => RentSlabModel.fromJson(
+                        Map<String, dynamic>.from(s as Map),
+                      ),
+                    )
+                    .toList();
+              } catch (_) {}
+            }
+            List<LeaseModificationRecord> parsedMods = const [];
+            if (map['modificationHistoryJson'] != null &&
+                map['modificationHistoryJson'].toString().isNotEmpty) {
+              try {
+                final modList =
+                    jsonDecode(map['modificationHistoryJson'].toString()) as List;
+                parsedMods = modList
+                    .map(
+                      (m) => LeaseModificationRecord.fromJson(
+                        Map<String, dynamic>.from(m as Map),
+                      ),
+                    )
+                    .toList();
+              } catch (_) {}
+            }
+
             return LeaseContractModel(
               id: map['id']?.toString(),
               title: (map['title'] ?? 'Untitled Lease').toString(),
               contractReference: (map['contractReference'] ?? '').toString(),
-              vendor: map['vendor']?.toString(),
+              vendor: (map['vendor'] ?? map['lessor'])?.toString(),
+              lessee: map['lessee']?.toString(),
               currency: (map['currency'] ?? 'INR').toString(),
               status: (map['status'] ?? 'ACTIVE').toString(),
               approvalStatus: (map['approvalStatus'] ?? 'PENDING_REVIEW')
@@ -168,13 +199,24 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
                 map['commencementDate']?.toString() ?? '',
               ),
               endDate: DateTime.tryParse(map['endDate']?.toString() ?? ''),
+              possessionDate: map['possessionDate'] != null
+                  ? DateTime.tryParse(map['possessionDate'].toString())
+                  : null,
+              rentScheduleMode: parsedSlabs.isNotEmpty ? 'CUSTOM_SLABS' : 'FIXED',
+              rentSlabs: parsedSlabs,
+              advanceAdjustedPeriods:
+                  (map['advanceAdjustedPeriods'] as num?)?.toInt() ?? 0,
               scope: (map['scope'] ?? 'PROPERTY').toString(),
               paymentFrequency: (map['paymentFrequency'] ?? 'MONTHLY')
                   .toString(),
               paymentTiming: (map['paymentTiming'] ?? 'END').toString(),
+              paymentDayOfMonth: (map['paymentDayOfMonth'] as num?)?.toInt(),
               ibrType: (map['ibrType'] ?? 'ANNUALISED').toString(),
               securityDeposit:
                   double.tryParse('${map['securityDeposit'] ?? 0}') ?? 0.0,
+              securityDepositRate: map['securityDepositRate'] != null
+                  ? double.tryParse('${map['securityDepositRate']}')
+                  : null,
               prepaidLeasePayments:
                   double.tryParse('${map['prepaidLeasePayments'] ?? 0}') ?? 0.0,
               initialDirectCosts:
@@ -183,8 +225,37 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
                   double.tryParse('${map['leaseIncentives'] ?? 0}') ?? 0.0,
               restorationCosts:
                   double.tryParse('${map['restorationCosts'] ?? 0}') ?? 0.0,
+              restorationDiscountRate: map['restorationDiscountRate'] != null
+                  ? double.tryParse('${map['restorationDiscountRate']}')
+                  : null,
+              rentFreePeriods: (map['rentFreePeriods'] as num?)?.toInt() ?? 0,
+              escalationRate:
+                  double.tryParse('${map['escalationRate'] ?? 0}') ?? 0.0,
+              escalationFrequencyMonths:
+                  (map['escalationFrequencyMonths'] as num?)?.toInt() ?? 12,
+              nonLeaseComponent:
+                  double.tryParse('${map['nonLeaseComponent'] ?? 0}') ?? 0.0,
+              combineNonLeaseComponents:
+                  (map['combineNonLeaseComponents'] as bool?) ?? false,
+              nonRecoverableGstRate:
+                  double.tryParse('${map['nonRecoverableGstRate'] ?? 0}') ?? 0.0,
+              recoverableGstRate:
+                  double.tryParse('${map['gstRate'] ?? 0}') ?? 0.0,
+              tdsRate194I: double.tryParse('${map['tdsRate'] ?? 0}') ?? 0.0,
+              extensionMonths: (map['extensionMonths'] as num?)?.toInt() ?? 0,
+              extensionReasonablyCertain:
+                  (map['extensionReasonablyCertain'] as bool?) ?? false,
+              purchaseOptionPrice:
+                  double.tryParse('${map['purchaseOptionPrice'] ?? 0}') ?? 0.0,
+              purchaseOptionReasonablyCertain:
+                  (map['purchaseOptionReasonablyCertain'] as bool?) ?? false,
+              ownershipTransfers: (map['ownershipTransfers'] as bool?) ?? false,
+              usefulLifeMonths: (map['usefulLifeMonths'] as num?)?.toInt(),
+              residualValueGuarantee:
+                  double.tryParse('${map['residualValueGuarantee'] ?? 0}') ?? 0.0,
               isExempt: (map['isExempt'] as bool?) ?? false,
               exemptionType: (map['exemptionType'] ?? 'NONE').toString(),
+              modificationHistory: parsedMods,
               schedule: schedule,
             );
           }).toList();
@@ -211,60 +282,92 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
     }
   }
 
+  Map<String, dynamic> _buildBackendPayload(
+    LeaseContractModel contract, {
+    bool includeSchedule = false,
+    String? effectiveDateIso,
+  }) {
+    return {
+      'title': contract.title,
+      'contractReference': contract.contractReference,
+      'vendor': contract.vendor,
+      if (contract.lessee != null) 'lessee': contract.lessee,
+      if (contract.vendor != null) 'lessor': contract.vendor,
+      'scope': contract.scope,
+      'status': contract.status,
+      'approvalStatus': contract.approvalStatus,
+      'currency': contract.currency,
+      'leaseTermMonths': contract.termMonths,
+      'monthlyPayment': contract.monthlyPayment,
+      'initialDiscountRate': contract.discountRate,
+      if (contract.commencementDate != null)
+        'commencementDate':
+            contract.commencementDate!.toIso8601String().split('T')[0],
+      if (contract.endDate != null)
+        'endDate': contract.endDate!.toIso8601String().split('T')[0],
+      if (contract.possessionDate != null)
+        'possessionDate':
+            contract.possessionDate!.toIso8601String().split('T')[0],
+      if (contract.rentSlabs.isNotEmpty)
+        'rentSlabs': contract.rentSlabs.map((s) => s.toJson()).toList(),
+      'advanceAdjustedPeriods': contract.advanceAdjustedPeriods,
+      'proRataBrokenPeriods': true,
+      'paymentFrequency': contract.paymentFrequency,
+      'paymentTiming': contract.paymentTiming,
+      if (contract.paymentDayOfMonth != null)
+        'paymentDayOfMonth': contract.paymentDayOfMonth,
+      'ibrType': contract.ibrType,
+      'securityDeposit': contract.securityDeposit,
+      if (contract.securityDepositRate != null)
+        'securityDepositRate': contract.securityDepositRate,
+      'prepaidLeasePayments': contract.prepaidLeasePayments,
+      'initialDirectCosts': contract.initialDirectCosts,
+      'leaseIncentives': contract.leaseIncentives,
+      'restorationCosts': contract.restorationCosts,
+      if (contract.restorationDiscountRate != null)
+        'restorationDiscountRate': contract.restorationDiscountRate,
+      'rentFreePeriods': contract.rentFreePeriods,
+      'escalationRate': contract.escalationRate,
+      'escalationFrequencyMonths': contract.escalationFrequencyMonths,
+      'nonLeaseComponent': contract.nonLeaseComponent,
+      'combineNonLeaseComponents': contract.combineNonLeaseComponents,
+      'nonRecoverableGstRate': contract.nonRecoverableGstRate,
+      'recoverableGstRate': contract.recoverableGstRate,
+      'tdsRate194I': contract.tdsRate194I,
+      'extensionMonths': contract.extensionMonths,
+      'extensionReasonablyCertain': contract.extensionReasonablyCertain,
+      'purchaseOptionPrice': contract.purchaseOptionPrice,
+      'purchaseOptionReasonablyCertain':
+          contract.purchaseOptionReasonablyCertain,
+      'ownershipTransfers': contract.ownershipTransfers,
+      if (contract.usefulLifeMonths != null)
+        'underlyingAssetUsefulLifeMonths': contract.usefulLifeMonths,
+      'residualValueGuarantee': contract.residualValueGuarantee,
+      'applyShortTermExemption': contract.applyShortTermExemption,
+      'applyLowValueExemption': contract.applyLowValueExemption,
+      'isExempt': contract.isExempt,
+      'exemptionType': contract.exemptionType,
+      'initialLiability': contract.initialLiability,
+      'initialROU': contract.initialROU,
+      if (contract.modificationHistory.isNotEmpty)
+        'modificationHistory':
+            contract.modificationHistory.map((m) => m.toJson()).toList(),
+      if (includeSchedule) 'schedule': contract.schedule,
+      if (effectiveDateIso != null) 'effectiveDate': effectiveDateIso,
+    };
+  }
+
   Future<void> _syncCreateToBackend(LeaseContractModel contract) async {
     try {
       final res = await http
           .post(
             Uri.parse('$_kApiBase/api/leases'),
             headers: await _authHeaders(),
-            body: jsonEncode({
-              'title': contract.title,
-              'contractReference': contract.contractReference,
-              'vendor': contract.vendor,
-              'scope': contract.scope,
-              'currency': contract.currency,
-              'leaseTermMonths': contract.termMonths,
-              'monthlyPayment': contract.monthlyPayment,
-              'initialDiscountRate': contract.discountRate,
-              if (contract.commencementDate != null)
-                'commencementDate':
-                    contract.commencementDate!.toIso8601String().split('T')[0],
-              'paymentFrequency': contract.paymentFrequency,
-              'paymentTiming': contract.paymentTiming,
-              if (contract.paymentDayOfMonth != null)
-                'paymentDayOfMonth': contract.paymentDayOfMonth,
-              'ibrType': contract.ibrType,
-              'securityDeposit': contract.securityDeposit,
-              if (contract.securityDepositRate != null)
-                'securityDepositRate': contract.securityDepositRate,
-              'prepaidLeasePayments': contract.prepaidLeasePayments,
-              'initialDirectCosts': contract.initialDirectCosts,
-              'leaseIncentives': contract.leaseIncentives,
-              'restorationCosts': contract.restorationCosts,
-              if (contract.restorationDiscountRate != null)
-                'restorationDiscountRate': contract.restorationDiscountRate,
-              'rentFreePeriods': contract.rentFreePeriods,
-              'escalationRate': contract.escalationRate,
-              'escalationFrequencyMonths': contract.escalationFrequencyMonths,
-              'nonLeaseComponent': contract.nonLeaseComponent,
-              'combineNonLeaseComponents': contract.combineNonLeaseComponents,
-              'nonRecoverableGstRate': contract.nonRecoverableGstRate,
-              'extensionMonths': contract.extensionMonths,
-              'extensionReasonablyCertain': contract.extensionReasonablyCertain,
-              'purchaseOptionPrice': contract.purchaseOptionPrice,
-              'purchaseOptionReasonablyCertain':
-                  contract.purchaseOptionReasonablyCertain,
-              'ownershipTransfers': contract.ownershipTransfers,
-              if (contract.usefulLifeMonths != null)
-                'underlyingAssetUsefulLifeMonths': contract.usefulLifeMonths,
-              'residualValueGuarantee': contract.residualValueGuarantee,
-              'applyShortTermExemption': contract.applyShortTermExemption,
-              'applyLowValueExemption': contract.applyLowValueExemption,
-            }),
+            body: jsonEncode(_buildBackendPayload(contract)),
           )
           .timeout(const Duration(seconds: 6));
 
-      // Adopt the server-generated ID so later approve/delete calls hit the same DB row.
+      // Adopt the server-generated ID so later approve/delete/update calls hit the same DB row.
       if (res.statusCode == 201 || res.statusCode == 200) {
         final body = jsonDecode(res.body) as Map<String, dynamic>;
         final serverId = (body['data'] as Map?)?['id']?.toString();
@@ -277,6 +380,30 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
       }
     } catch (_) {
       // Silent fallback if PostgreSQL DB is offline in local sandbox
+    }
+  }
+
+  Future<void> _syncUpdateToBackend(
+    LeaseContractModel contract, {
+    String? effectiveDateIso,
+  }) async {
+    if (contract.status == 'DRAFT') return;
+    try {
+      await http
+          .put(
+            Uri.parse('$_kApiBase/api/leases/${contract.id}'),
+            headers: await _authHeaders(),
+            body: jsonEncode(
+              _buildBackendPayload(
+                contract,
+                includeSchedule: true,
+                effectiveDateIso: effectiveDateIso,
+              ),
+            ),
+          )
+          .timeout(const Duration(seconds: 6));
+    } catch (_) {
+      // Silent fallback if PostgreSQL DB is offline
     }
   }
 
@@ -370,8 +497,16 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
   }
 
   void updateContract(String id, LeaseContractModel updated) {
+    final prev = state.where((c) => c.id == id).firstOrNull;
     state = state.map((c) => c.id == id ? updated : c).toList();
     _persistToStorage();
+    if (updated.status != 'DRAFT') {
+      if (prev?.status == 'DRAFT') {
+        _syncCreateToBackend(updated);
+      } else {
+        _syncUpdateToBackend(updated);
+      }
+    }
     _emitNotif(
       title: 'Lease Contract Updated',
       message: '"${updated.title}" terms and schedule were updated.',
@@ -515,6 +650,10 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
       final dateStr = terminationDate != null
           ? terminationDate.toIso8601String().split('T').first
           : 'effective date';
+      _syncUpdateToBackend(
+        target,
+        effectiveDateIso: terminationDate?.toIso8601String().split('T').first,
+      );
       _emitNotif(
         title: 'Lease Terminated Early',
         message:
@@ -561,6 +700,7 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
     final target = state.where((c) => c.id == id).firstOrNull;
     if (target != null) {
       final effDate = mod.effectiveDate.toIso8601String().split('T').first;
+      _syncUpdateToBackend(target, effectiveDateIso: effDate);
       _emitNotif(
         title: 'Lease Modified & Remeasured',
         message:

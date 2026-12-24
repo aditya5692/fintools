@@ -18,6 +18,9 @@ const leaseBaseSchema = z.object({
     title: z.string().optional().default('Untitled Lease'),
     contractReference: z.string().optional().default(''),
     vendor: z.string().optional(),
+    lessee: z.string().optional(),
+    lessor: z.string().optional(),
+    status: z.string().optional(),
     scope: z.enum(['PROPERTY', 'VEHICLE', 'EQUIPMENT', 'OTHER']).optional().default('PROPERTY'),
     currency: z.string().optional().default('INR'),
     functionalCurrency: z.string().optional().default('INR'),
@@ -129,7 +132,8 @@ export const modifySchema = z.object({
 
 export const portfolioExportSchema = z.object({
     body: z.object({
-        reportingDate: z.string(),
+        reportingDate: flexibleIsoDate,
+        periodStartDate: flexibleIsoDate.optional(),
         leases: z.array(z.any()).max(200, 'Maximum 200 leases for portfolio export'),
     }),
 });

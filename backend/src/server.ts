@@ -67,6 +67,10 @@ import {
     parseMigrationSpreadsheet,
 } from './engine/migrationWorkbook';
 import {
+    generateBulkLeaseTemplateExcel,
+    parseBulkLeaseWorkbook,
+} from './engine/bulkLeaseWorkbook';
+import {
     computeBulkTransitionAdoption,
     generateAdoptionTemplateExcel,
     parseAdoptionSpreadsheet,
@@ -235,7 +239,7 @@ export function buildServer() {
                     initialLiability: initial.initialLiability.toNumber(),
                     initialRou: initial.initialRou.toNumber(),
                     commencementDatePayment: initial.commencementDatePayment.toNumber(),
-                    prepaidLeasePayments,
+                    prepaidLeasePayments: effectivePrepaid,
                     initialDirectCosts,
                     leaseIncentives,
                     securityDepositNominal: securityDeposit,
@@ -329,29 +333,29 @@ export function buildServer() {
         let schedule = body.schedule || [];
         let initialLiabilityVal = Number(body.initialLiability) || 0;
         let initialRouVal = Number(body.initialROU) || 0;
-        const sdUnwinding = calculateSecurityDepositUnwinding(securityDeposit, securityDepositRate, cashFlows.length, periodsPerYear);
+        const initComputed = calculateInitialMeasurement({
+            cashFlows,
+            effectiveTermMonths: cfDetail.effectiveTermMonths,
+            annualDiscountRate: discountRate,
+            periodsPerYear,
+            commencementDate,
+            paymentTiming,
+            paymentDayOfMonth,
+            ibrType,
+            initialDirectCosts,
+            prepaidLeasePayments: effectivePrepaid,
+            leaseIncentives,
+            restorationFutureCost: restorationCosts,
+            restorationDiscountRate: parsed.restorationDiscountRate,
+            securityDepositNominal: securityDeposit,
+            securityDepositMarketRate: securityDepositRate,
+        });
 
         if (!schedule.length) {
-            const init = calculateInitialMeasurement({
-                cashFlows,
-                effectiveTermMonths: cfDetail.effectiveTermMonths,
-                annualDiscountRate: discountRate,
-                periodsPerYear,
-                commencementDate,
-                paymentTiming,
-                paymentDayOfMonth,
-                ibrType,
-                initialDirectCosts,
-                prepaidLeasePayments: effectivePrepaid,
-                leaseIncentives,
-                restorationFutureCost: restorationCosts,
-                securityDepositNominal: securityDeposit,
-                securityDepositMarketRate: securityDepositRate,
-            });
-            initialLiabilityVal = init.initialLiability.toNumber();
-            initialRouVal = init.initialRou.toNumber();
+            initialLiabilityVal = initComputed.initialLiability.toNumber();
+            initialRouVal = initComputed.initialRou.toNumber();
             schedule = generateAmortizationSchedule(
-                init.initialLiability, init.initialRou, cashFlows, discountRate,
+                initComputed.initialLiability, initComputed.initialRou, cashFlows, discountRate,
                 periodsPerYear, commencementDate, paymentTiming, ibrType,
                 {
                     paymentDayOfMonth,
@@ -371,13 +375,15 @@ export function buildServer() {
             schedule,
             paymentFrequency,
             paymentTiming,
+            paymentDayOfMonth,
             ibrType,
             initialDirectCosts,
             leaseIncentives,
-            restorationCosts,
+            restorationCosts: initComputed.restorationProvisionPV.toNumber(),
             securityDeposit,
-            prepaidRent: sdUnwinding.prepaidRent.toNumber(),
-            prepaidLeasePayments,
+            prepaidRent: initComputed.securityDepositPrepaid.toNumber(),
+            prepaidLeasePayments: effectivePrepaid,
+            commencementDatePayment: initComputed.commencementDatePayment.toNumber(),
             status: body.status,
             modificationHistory: Array.isArray(body.modificationHistory) ? body.modificationHistory : [],
         });
@@ -389,7 +395,45 @@ export function buildServer() {
         return reply.send(outBuf);
     });
 
-    // ─── 3. Bulk Calculate Leases ────────────────────────────────────────────
+    // ─── 3. Bulk Calculate Leases + 2-Sheet Smart Excel Template & Parser ────
+    server.get('/api/leases/bulk-template', { preHandler: [authenticate] }, async (_request, reply) => {
+        try {
+            const buf = await generateBulkLeaseTemplateExcel();
+            reply
+                .header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                .header('Content-Disposition', 'attachment; filename="Fintools_200Plus_Lease_Template.xlsx"')
+                .header('Content-Length', buf.length)
+                .header('Cache-Control', 'no-store');
+            return reply.send(buf);
+        } catch (e: any) {
+            return reply.status(500).send({ status: 'error', error: e.message });
+        }
+    });
+
+    server.post('/api/leases/bulk-parse', { preHandler: [authenticate] }, async (request, reply) => {
+        try {
+            const body = (request.body ?? {}) as {
+                fileName?: string;
+                fileBase64?: string;
+                csvText?: string;
+            };
+            const parsed = await parseBulkLeaseWorkbook(
+                body.fileName || 'leases.xlsx',
+                body.fileBase64,
+                body.csvText
+            );
+            return reply.send({
+                status: 'success',
+                count: parsed.leases.length,
+                slabCount: parsed.slabCount,
+                warnings: parsed.warnings,
+                leases: parsed.leases,
+            });
+        } catch (e: any) {
+            return reply.status(400).send({ status: 'error', error: e.message });
+        }
+    });
+
     const MAX_BULK_LEASES = 500;
     server.post('/api/leases/bulk-calculate', { preHandler: [authenticate] }, async (request, reply) => {
         const body = request.body as any;
@@ -513,9 +557,23 @@ export function buildServer() {
                 return {
                     status: 'success',
                     title,
+                    contractReference: lease.contractReference || lease.leaseId || '',
+                    vendor: lease.vendor || '',
+                    scope: parsed.scope,
+                    commencementDate,
+                    ...(parsed.endDate ? { endDate: parsed.endDate } : {}),
+                    paymentFrequency: parsed.paymentFrequency,
+                    paymentTiming,
+                    ibrType,
                     termMonths: effectiveTermMonths,
                     monthlyPayment,
                     discountRate,
+                    securityDeposit,
+                    initialDirectCosts,
+                    leaseIncentives,
+                    restorationCosts,
+                    advanceAdjustedPeriods: parsed.advanceAdjustedPeriods,
+                    ...(parsed.rentSlabs && parsed.rentSlabs.length > 0 ? { rentSlabs: parsed.rentSlabs } : {}),
                     isExempt: init.isExempt,
                     exemptionType: init.exemptionType,
                     initialLiability: init.initialLiability.toNumber(),
@@ -1046,18 +1104,35 @@ export function buildServer() {
                 });
             }
 
-            const cashFlows = buildLeaseCashFlows({
+            const cfDetail = buildLeaseCashFlowsDetailed({
                 termMonths: parsed.termMonths,
                 basePayment: parsed.monthlyPayment,
                 periodsPerYear: parsed.periodsPerYear,
+                commencementDate: parsed.commencementDate,
+                endDate: parsed.endDate,
+                rentSlabs: parsed.rentSlabs,
+                advanceAdjustedPeriods: parsed.advanceAdjustedPeriods,
+                proRataBrokenPeriods: parsed.proRataBrokenPeriods,
                 explicitCashFlows: parsed.cashFlows,
                 rentFreePeriods: parsed.rentFreePeriods,
                 escalationRate: parsed.escalationRate,
                 escalationFrequencyMonths: parsed.escalationFrequencyMonths,
+                escalationFixedAmount: parsed.escalationFixedAmount,
+                nonLeaseComponent: parsed.nonLeaseComponent,
+                combineNonLeaseComponents: parsed.combineNonLeaseComponents,
+                nonRecoverableGstRate: parsed.nonRecoverableGstRate,
+                purchaseOptionPrice: parsed.purchaseOptionPrice,
+                purchaseOptionReasonablyCertain: parsed.purchaseOptionReasonablyCertain,
+                residualValueGuarantee: parsed.residualValueGuarantee,
+                terminationPenalty: parsed.terminationPenalty,
+                terminationOptionReasonablyCertain: parsed.terminationOptionReasonablyCertain,
                 extensionMonths: parsed.extensionMonths,
                 extensionReasonablyCertain: parsed.extensionReasonablyCertain,
             });
-            const effectiveTermMonths = parsed.termMonths + (parsed.extensionReasonablyCertain ? parsed.extensionMonths : 0);
+            const cashFlows = cfDetail.flows;
+            const effectiveTermMonths = cfDetail.effectiveTermMonths;
+            const effectivePrepaid = parsed.prepaidLeasePayments > 0 ? parsed.prepaidLeasePayments : cfDetail.advanceAdjustedAmount;
+
             const initial = calculateInitialMeasurement({
                 cashFlows,
                 effectiveTermMonths,
@@ -1068,7 +1143,7 @@ export function buildServer() {
                 paymentDayOfMonth: parsed.paymentDayOfMonth,
                 ibrType: parsed.ibrType,
                 initialDirectCosts: parsed.initialDirectCosts,
-                prepaidLeasePayments: parsed.prepaidLeasePayments,
+                prepaidLeasePayments: effectivePrepaid,
                 leaseIncentives: parsed.leaseIncentives,
                 restorationFutureCost: parsed.restorationCosts,
                 restorationDiscountRate: parsed.restorationDiscountRate,
@@ -1076,28 +1151,46 @@ export function buildServer() {
                 securityDepositMarketRate: parsed.securityDepositRate,
                 applyShortTermExemption: parsed.applyShortTermExemption,
                 applyLowValueExemption: parsed.applyLowValueExemption,
+                underlyingAssetNewValueUsd: parsed.underlyingAssetNewValue,
             });
+
+            const monthsPerPeriod = Math.max(1, Math.round(12 / parsed.periodsPerYear));
+            const usefulLifePeriods = (parsed.ownershipTransfers || parsed.purchaseOptionReasonablyCertain) && parsed.underlyingAssetUsefulLifeMonths
+                ? Math.max(1, Math.round(parsed.underlyingAssetUsefulLifeMonths / monthsPerPeriod))
+                : undefined;
 
             const rawSchedule = generateAmortizationSchedule(
                 initial.initialLiability, initial.initialRou, cashFlows, parsed.discountRate,
                 parsed.periodsPerYear, parsed.commencementDate, parsed.paymentTiming, parsed.ibrType,
-                { paymentDayOfMonth: parsed.paymentDayOfMonth, commencementPaymentExcludedFromLiability: parsed.paymentTiming === 'BEGINNING', isExempt: initial.isExempt }
+                {
+                    paymentDayOfMonth: parsed.paymentDayOfMonth,
+                    usefulLifePeriods,
+                    commencementPaymentExcludedFromLiability: parsed.paymentTiming === 'BEGINNING',
+                    isExempt: initial.isExempt,
+                    periodStartDates: cfDetail.periodStartDates,
+                }
             );
 
-            const endDate = addMonthsSafe(commDate, effectiveTermMonths);
+            const endDate = parsed.endDate
+                ? parseIsoDateUTC(parsed.endDate)
+                : addMonthsSafe(commDate, effectiveTermMonths);
+            const rawBody = (request.body ?? {}) as Record<string, any>;
             const created = await db.lease.create({
                 data: {
                     tenantId: request.user!.tenantId,
                     title: parsed.title,
                     contractReference: parsedZod.data.body.contractReference || `REF-${Date.now()}`,
-                    vendor: parsedZod.data.body.vendor,
+                    vendor: parsedZod.data.body.vendor || parsedZod.data.body.lessor,
+                    lessee: parsedZod.data.body.lessee || null,
+                    lessor: parsedZod.data.body.lessor || parsedZod.data.body.vendor || null,
                     currency: parsed.currency,
                     functionalCurrency: parsed.functionalCurrency,
                     spotFxRate: parsed.spotFxRate,
-                    status: 'ACTIVE',
-                    approvalStatus: 'PENDING_REVIEW',
+                    status: parsedZod.data.body.status || 'ACTIVE',
+                    approvalStatus: parsedZod.data.body.status === 'DRAFT' ? 'DRAFT' : 'PENDING_REVIEW',
                     initialDiscountRate: parsed.discountRate,
                     commencementDate: commDate,
+                    possessionDate: parsed.possessionDate ? parseIsoDateUTC(parsed.possessionDate) : null,
                     endDate,
                     termMonths: effectiveTermMonths,
                     basePeriodicPayment: parsed.monthlyPayment,
@@ -1117,6 +1210,24 @@ export function buildServer() {
                     rentFreePeriods: parsed.rentFreePeriods,
                     escalationRate: parsed.escalationRate,
                     escalationFrequencyMonths: parsed.escalationFrequencyMonths,
+                    nonLeaseComponent: parsed.nonLeaseComponent,
+                    combineNonLeaseComponents: parsed.combineNonLeaseComponents,
+                    nonRecoverableGstRate: parsed.nonRecoverableGstRate,
+                    gstRate: parsedZod.data.body.recoverableGstRate ?? null,
+                    tdsRate: parsedZod.data.body.tdsRate194I ?? null,
+                    extensionMonths: parsed.extensionMonths,
+                    extensionReasonablyCertain: parsed.extensionReasonablyCertain,
+                    purchaseOptionPrice: parsed.purchaseOptionPrice,
+                    purchaseOptionReasonablyCertain: parsed.purchaseOptionReasonablyCertain,
+                    ownershipTransfers: parsed.ownershipTransfers,
+                    usefulLifeMonths: parsed.underlyingAssetUsefulLifeMonths ?? null,
+                    residualValueGuarantee: parsed.residualValueGuarantee,
+                    advanceAdjustedPeriods: parsed.advanceAdjustedPeriods ?? 0,
+                    proRataBrokenPeriods: parsed.proRataBrokenPeriods ?? true,
+                    rentSlabsJson: parsed.rentSlabs && parsed.rentSlabs.length > 0 ? JSON.stringify(parsed.rentSlabs) : null,
+                    modificationHistoryJson: Array.isArray(rawBody.modificationHistory) && rawBody.modificationHistory.length > 0
+                        ? JSON.stringify(rawBody.modificationHistory)
+                        : null,
                     isExempt: initial.isExempt,
                     exemptionType: initial.exemptionType,
                     initialLiability: initial.initialLiability.toNumber(),
@@ -1128,9 +1239,11 @@ export function buildServer() {
                             revisedDiscountRate: parsed.discountRate,
                             newLiabilityBalance: initial.initialLiability.toNumber(),
                             schedules: {
-                                create: rawSchedule.map(r => ({
+                                create: rawSchedule.map((r, idx) => ({
                                     periodNumber: r.period,
-                                    periodStart: commDate,
+                                    periodStart: cfDetail.periodStartDates?.[idx]
+                                        ? parseIsoDateUTC(cfDetail.periodStartDates[idx])
+                                        : addMonthsSafe(commDate, monthsPerPeriod * idx),
                                     periodEnd: parseIsoDateUTC(r.date),
                                     openingLiability: r.openingLiability.toNumber(),
                                     payment: r.payment.toNumber(),
@@ -1162,6 +1275,149 @@ export function buildServer() {
             return reply.status(201).send({ status: 'success', data: created });
         } catch (e: any) {
             return reply.status(503).send({ status: 'error', message: 'Could not persist lease', detail: e.message });
+        }
+    });
+
+    // Update / Persist Edits, Modifications & Terminations on an Existing Lease
+    server.put('/api/leases/:id', { preHandler: [authenticate] }, async (request, reply) => {
+        try {
+            const { id } = request.params as { id: string };
+            const body = (request.body ?? {}) as Record<string, any>;
+            const db = getTenantScopedClient(request.user!.tenantId);
+            const existing = await db.lease.findFirst({ where: { id } });
+            if (!existing) {
+                return reply.status(404).send({ status: 'error', message: 'Lease not found' });
+            }
+
+            const activeLock = await db.periodCloseLock.findFirst({ orderBy: { lockedUntil: 'desc' } });
+            if (activeLock && body.effectiveDate) {
+                const effDate = parseIsoDateUTC(String(body.effectiveDate));
+                if (effDate <= activeLock.lockedUntil) {
+                    return reply.status(423).send({
+                        status: 'error',
+                        message: `Period locked until ${activeLock.lockedUntil.toISOString().split('T')[0]}. Cannot modify or terminate inside a closed period.`,
+                    });
+                }
+            }
+
+            const commDate = body.commencementDate ? parseIsoDateUTC(String(body.commencementDate)) : existing.commencementDate;
+            const endDate = body.endDate ? parseIsoDateUTC(String(body.endDate)) : existing.endDate;
+            const updateData: Record<string, any> = {
+                ...(body.title != null ? { title: String(body.title) } : {}),
+                ...(body.contractReference != null ? { contractReference: String(body.contractReference) } : {}),
+                ...(body.vendor != null ? { vendor: String(body.vendor) } : {}),
+                ...(body.lessee != null ? { lessee: String(body.lessee) } : {}),
+                ...(body.lessor != null ? { lessor: String(body.lessor) } : {}),
+                ...(body.scope != null ? { scope: String(body.scope) } : {}),
+                ...(body.status != null ? { status: String(body.status) } : {}),
+                ...(body.approvalStatus != null ? { approvalStatus: String(body.approvalStatus) } : {}),
+                ...(body.currency != null ? { currency: String(body.currency) } : {}),
+                ...(body.initialDiscountRate != null ? { initialDiscountRate: Number(body.initialDiscountRate) } : {}),
+                commencementDate: commDate,
+                endDate,
+                ...(body.possessionDate !== undefined
+                    ? { possessionDate: body.possessionDate ? parseIsoDateUTC(String(body.possessionDate)) : null }
+                    : {}),
+                ...(body.leaseTermMonths != null ? { termMonths: Number(body.leaseTermMonths) } : {}),
+                ...(body.monthlyPayment != null ? { basePeriodicPayment: Number(body.monthlyPayment) } : {}),
+                ...(body.paymentFrequency != null ? { paymentFrequency: String(body.paymentFrequency) } : {}),
+                ...(body.paymentTiming != null ? { paymentTiming: String(body.paymentTiming) } : {}),
+                ...(body.paymentDayOfMonth !== undefined ? { paymentDayOfMonth: body.paymentDayOfMonth != null ? Number(body.paymentDayOfMonth) : null } : {}),
+                ...(body.ibrType != null ? { ibrType: String(body.ibrType) } : {}),
+                ...(body.securityDeposit != null ? { securityDeposit: Number(body.securityDeposit) } : {}),
+                ...(body.securityDepositRate != null ? { securityDepositRate: Number(body.securityDepositRate) } : {}),
+                ...(body.prepaidLeasePayments != null ? { prepaidLeasePayments: Number(body.prepaidLeasePayments) } : {}),
+                ...(body.initialDirectCosts != null ? { initialDirectCosts: Number(body.initialDirectCosts) } : {}),
+                ...(body.leaseIncentives != null ? { leaseIncentives: Number(body.leaseIncentives) } : {}),
+                ...(body.restorationCosts != null ? { restorationCosts: Number(body.restorationCosts) } : {}),
+                ...(body.restorationDiscountRate != null ? { restorationDiscountRate: Number(body.restorationDiscountRate) } : {}),
+                ...(body.rentFreePeriods != null ? { rentFreePeriods: Number(body.rentFreePeriods) } : {}),
+                ...(body.escalationRate != null ? { escalationRate: Number(body.escalationRate) } : {}),
+                ...(body.escalationFrequencyMonths != null ? { escalationFrequencyMonths: Number(body.escalationFrequencyMonths) } : {}),
+                ...(body.nonLeaseComponent != null ? { nonLeaseComponent: Number(body.nonLeaseComponent) } : {}),
+                ...(body.combineNonLeaseComponents != null ? { combineNonLeaseComponents: Boolean(body.combineNonLeaseComponents) } : {}),
+                ...(body.nonRecoverableGstRate != null ? { nonRecoverableGstRate: Number(body.nonRecoverableGstRate) } : {}),
+                ...(body.recoverableGstRate != null ? { gstRate: Number(body.recoverableGstRate) } : {}),
+                ...(body.tdsRate194I != null ? { tdsRate: Number(body.tdsRate194I) } : {}),
+                ...(body.extensionMonths != null ? { extensionMonths: Number(body.extensionMonths) } : {}),
+                ...(body.extensionReasonablyCertain != null ? { extensionReasonablyCertain: Boolean(body.extensionReasonablyCertain) } : {}),
+                ...(body.purchaseOptionPrice != null ? { purchaseOptionPrice: Number(body.purchaseOptionPrice) } : {}),
+                ...(body.purchaseOptionReasonablyCertain != null ? { purchaseOptionReasonablyCertain: Boolean(body.purchaseOptionReasonablyCertain) } : {}),
+                ...(body.ownershipTransfers != null ? { ownershipTransfers: Boolean(body.ownershipTransfers) } : {}),
+                ...(body.underlyingAssetUsefulLifeMonths !== undefined
+                    ? { usefulLifeMonths: body.underlyingAssetUsefulLifeMonths != null ? Number(body.underlyingAssetUsefulLifeMonths) : null }
+                    : {}),
+                ...(body.residualValueGuarantee != null ? { residualValueGuarantee: Number(body.residualValueGuarantee) } : {}),
+                ...(body.advanceAdjustedPeriods != null ? { advanceAdjustedPeriods: Number(body.advanceAdjustedPeriods) } : {}),
+                ...(body.proRataBrokenPeriods != null ? { proRataBrokenPeriods: Boolean(body.proRataBrokenPeriods) } : {}),
+                ...(Array.isArray(body.rentSlabs) ? { rentSlabsJson: body.rentSlabs.length > 0 ? JSON.stringify(body.rentSlabs) : null } : {}),
+                ...(Array.isArray(body.modificationHistory) ? { modificationHistoryJson: body.modificationHistory.length > 0 ? JSON.stringify(body.modificationHistory) : null } : {}),
+                ...(body.isExempt != null ? { isExempt: Boolean(body.isExempt) } : {}),
+                ...(body.exemptionType != null ? { exemptionType: String(body.exemptionType) } : {}),
+                ...(body.initialLiability != null ? { initialLiability: Number(body.initialLiability) } : {}),
+                ...(body.initialROU != null ? { initialRou: Number(body.initialROU) } : {}),
+            };
+
+            const updated = await db.lease.update({
+                where: { id },
+                data: updateData,
+            });
+
+            if (Array.isArray(body.schedule) && body.schedule.length > 0) {
+                // Deactivate previous active schedule rows and persist the latest event snapshot
+                await prisma.amortizationSchedule.updateMany({
+                    where: { event: { leaseId: id }, isActive: true },
+                    data: { isActive: false },
+                });
+                const eventType = body.status === 'TERMINATED'
+                    ? 'TERMINATION'
+                    : body.status === 'MODIFIED'
+                        ? 'MODIFICATION'
+                        : 'INITIAL_RECOGNITION';
+                const freq = String(body.paymentFrequency || existing.paymentFrequency || 'MONTHLY');
+                const mpp = Math.max(1, Math.round(12 / (FREQ_MAP[freq] || 12)));
+                await prisma.leaseEvent.create({
+                    data: {
+                        leaseId: id,
+                        eventType,
+                        effectiveDate: body.effectiveDate ? parseIsoDateUTC(String(body.effectiveDate)) : new Date(),
+                        revisedDiscountRate: Number(body.initialDiscountRate ?? existing.initialDiscountRate),
+                        newLiabilityBalance: Number(body.initialLiability ?? existing.initialLiability),
+                        schedules: {
+                            create: body.schedule.map((r: any, idx: number) => ({
+                                periodNumber: Number(r.period ?? idx + 1),
+                                periodStart: addMonthsSafe(commDate, mpp * idx),
+                                periodEnd: r.date ? parseIsoDateUTC(String(r.date)) : addMonthsSafe(commDate, mpp * (idx + 1)),
+                                openingLiability: Number(r.openingBalance ?? r.openingLiability ?? 0),
+                                payment: Number(r.payment ?? 0),
+                                interestExpense: Number(r.interest ?? r.interestExpense ?? 0),
+                                principalReduction: Number(r.principalReduction ?? ((Number(r.payment ?? 0)) - (Number(r.interest ?? 0)))),
+                                closingLiability: Number(r.closingBalance ?? r.closingLiability ?? 0),
+                                openingRou: Number(r.openingRou ?? 0),
+                                depreciationExpense: Number(r.depreciation ?? r.depreciationExpense ?? 0),
+                                closingRou: Number(r.closingRou ?? 0),
+                                isActive: true,
+                            })),
+                        },
+                    },
+                });
+            }
+
+            await db.auditLog.create({
+                data: {
+                    tenantId: request.user!.tenantId,
+                    userId: request.user!.uid,
+                    userEmail: request.user!.email,
+                    entityType: 'LEASE',
+                    entityId: id,
+                    action: body.status === 'TERMINATED' ? 'TERMINATE' : body.status === 'MODIFIED' ? 'MODIFY' : 'UPDATE',
+                    afterJson: JSON.stringify({ status: updated.status, title: updated.title }),
+                },
+            });
+
+            return reply.send({ status: 'success', data: updated });
+        } catch (e: any) {
+            return reply.status(503).send({ status: 'error', message: 'Could not update lease', detail: e.message });
         }
     });
 

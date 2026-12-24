@@ -350,13 +350,25 @@ class LeaseContractModel {
       'advanceAdjustedPeriods': advanceAdjustedPeriods,
     'paymentFrequency': paymentFrequency,
     'paymentTiming': paymentTiming,
+    if (paymentDayOfMonth != null) 'paymentDayOfMonth': paymentDayOfMonth,
     'ibrType': ibrType,
     'vendor': vendor,
+    if (lessee != null) 'lessee': lessee,
     'securityDeposit': securityDeposit,
+    if (securityDepositRate != null) 'securityDepositRate': securityDepositRate,
     'initialDirectCosts': initialDirectCosts,
     'prepaidLeasePayments': prepaidLeasePayments,
     'leaseIncentives': leaseIncentives,
     'restorationCosts': restorationCosts,
+    if (restorationDiscountRate != null)
+      'restorationDiscountRate': restorationDiscountRate,
+    if (endDate != null) 'endDate': endDate!.toIso8601String().split('T')[0],
+    if (possessionDate != null)
+      'possessionDate': possessionDate!.toIso8601String().split('T')[0],
+    if (rentSlabs.isNotEmpty)
+      'rentSlabs': rentSlabs.map((s) => s.toJson()).toList(),
+    if (modificationHistory.isNotEmpty)
+      'modificationHistory': modificationHistory.map((m) => m.toJson()).toList(),
     'isExempt': isExempt,
     'exemptionType': exemptionType,
     'schedule': schedule,

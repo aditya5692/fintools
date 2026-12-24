@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:file_picker/file_picker.dart';
+import '../../../../core/storage/web_storage.dart';
 import '../../../../core/utils/formatters.dart';
 import '../../../../core/widgets/responsive_widgets.dart';
 import '../../data/lease_contract_model.dart';
@@ -16,22 +17,36 @@ import '../../../onboarding/sample_portfolio.dart';
 
 class _RentSlabRowState {
   final TextEditingController fromCtrl;
+  final TextEditingController monthsCtrl;
   final TextEditingController toCtrl;
   final TextEditingController amountCtrl;
   final TextEditingController labelCtrl;
 
   _RentSlabRowState({
     String from = '',
+    String months = '',
     String to = '',
     String amount = '',
     String label = '',
   }) : fromCtrl = TextEditingController(text: from),
+       monthsCtrl = TextEditingController(
+         text: months.isNotEmpty ? months : _deriveMonths(from, to),
+       ),
        toCtrl = TextEditingController(text: to),
        amountCtrl = TextEditingController(text: amount),
        labelCtrl = TextEditingController(text: label);
 
+  static String _deriveMonths(String from, String to) {
+    final s = parseFlexibleDate(from);
+    final e = parseFlexibleDate(to);
+    if (s == null || e == null || e.isBefore(s)) return '';
+    final t = computeTenureSummary(s, e);
+    return t.months > 0 ? t.months.toString() : '';
+  }
+
   void dispose() {
     fromCtrl.dispose();
+    monthsCtrl.dispose();
     toCtrl.dispose();
     amountCtrl.dispose();
     labelCtrl.dispose();
@@ -39,7 +54,8 @@ class _RentSlabRowState {
 }
 
 class LeaseContractsPage extends ConsumerStatefulWidget {
-  const LeaseContractsPage({super.key});
+  final String? initialLeaseId;
+  const LeaseContractsPage({super.key, this.initialLeaseId});
 
   @override
   ConsumerState<LeaseContractsPage> createState() => _LeaseContractsPageState();
@@ -91,8 +107,11 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
   bool _applyLowValueExemption = false;
   bool _hasEarlierPossession = false;
   bool _isSyncingTenure = false;
+  bool _isSyncingSlab = false;
   String _rentScheduleMode = 'FIXED'; // FIXED, PERCENT_ESCALATION, CUSTOM_SLABS
   final List<_RentSlabRowState> _slabRows = [];
+  List<Map<String, dynamic>> _savedTemplates = [];
+  static const String _kTemplatesStorageKey = 'fintools_lease_templates_v1';
 
   // Asset Specific Detail Controllers
   final _propAreaCtrl = TextEditingController();
@@ -116,6 +135,261 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
   void initState() {
     super.initState();
     _termCtrl.addListener(_updateEndDate);
+    _loadSavedTemplates();
+    if (widget.initialLeaseId != null && widget.initialLeaseId!.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _openLeaseById(widget.initialLeaseId!);
+      });
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant LeaseContractsPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialLeaseId != oldWidget.initialLeaseId &&
+        widget.initialLeaseId != null &&
+        widget.initialLeaseId!.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _openLeaseById(widget.initialLeaseId!);
+      });
+    }
+  }
+
+  void _showContractDetailDialog(LeaseContractModel c) {
+    showDialog(
+      context: context,
+      builder: (dialogContext) => Dialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: (MediaQuery.sizeOf(dialogContext).width * 0.94).clamp(
+              320.0,
+              860.0,
+            ),
+            maxHeight: MediaQuery.sizeOf(dialogContext).height * 0.9,
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(20),
+            child: _buildContractDetail(c, dialogContext: dialogContext),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _openLeaseById(String leaseId) {
+    if (!mounted) return;
+    final list = ref.read(leaseContractsProvider);
+    final match = list.where((c) => c.id == leaseId).firstOrNull;
+    if (match != null) {
+      setState(() => _expandedContractId = match.id);
+      _showContractDetailDialog(match);
+    }
+  }
+
+  void _loadSavedTemplates() {
+    try {
+      final raw = readLocalStorage(_kTemplatesStorageKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw) as List;
+        _savedTemplates = decoded
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+      }
+    } catch (_) {
+      _savedTemplates = [];
+    }
+  }
+
+  void _persistTemplates() {
+    try {
+      writeLocalStorage(_kTemplatesStorageKey, jsonEncode(_savedTemplates));
+    } catch (_) {}
+  }
+
+  Future<void> _showSaveTemplateDialog() async {
+    final nameCtrl = TextEditingController(
+      text: _titleCtrl.text.trim().isNotEmpty
+          ? '${_titleCtrl.text.trim()} Template'
+          : 'Standard Branch Lease Template',
+    );
+    final savedName = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Save Reusable Lease Template'),
+        content: SizedBox(
+          width: 420,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Reuse frequency, payment timing, discount rate, escalation/slab rules, deposit, and tax defaults across 200+ similar leases.',
+                style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: nameCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Template Name',
+                  border: OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, nameCtrl.text.trim()),
+            child: const Text('Save Template'),
+          ),
+        ],
+      ),
+    );
+    nameCtrl.dispose();
+    if (savedName == null || savedName.isEmpty) return;
+
+    final tpl = <String, dynamic>{
+      'name': savedName,
+      'scope': _selectedScope,
+      'frequency': _selectedFrequency,
+      'timing': _selectedPaymentTiming,
+      'ibrType': _selectedIbrType,
+      'termMonths': _termCtrl.text.trim(),
+      'rate': _rateCtrl.text.trim(),
+      'rentScheduleMode': _rentScheduleMode,
+      'rentFree': _rentFreeCtrl.text.trim(),
+      'escalationRate': _escalationRateCtrl.text.trim(),
+      'escalationFreq': _escalationFreqCtrl.text.trim(),
+      'advanceAdjustedPeriods': _advanceAdjustedPeriodsCtrl.text.trim(),
+      'blockedGst': _blockedGstCtrl.text.trim(),
+      'recoverableGst': _recoverableGstCtrl.text.trim(),
+      'tds194I': _tds194ICtrl.text.trim(),
+      'combineNonLease': _combineNonLease,
+    };
+
+    setState(() {
+      _savedTemplates.removeWhere((t) => t['name'] == savedName);
+      _savedTemplates.insert(0, tpl);
+    });
+    _persistTemplates();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Saved template "$savedName"'),
+        backgroundColor: const Color(0xFF10B981),
+      ),
+    );
+  }
+
+  void _applySavedTemplate(Map<String, dynamic> tpl) {
+    _isSyncingTenure = true;
+    setState(() {
+      _selectedScope = tpl['scope']?.toString() ?? 'PROPERTY';
+      _selectedFrequency = tpl['frequency']?.toString() ?? 'MONTHLY';
+      _selectedPaymentTiming = tpl['timing']?.toString() ?? 'END';
+      _selectedIbrType = tpl['ibrType']?.toString() ?? 'ANNUALISED';
+      if ((tpl['termMonths']?.toString() ?? '').isNotEmpty) {
+        _termCtrl.text = tpl['termMonths'].toString();
+      }
+      if ((tpl['rate']?.toString() ?? '').isNotEmpty) {
+        _rateCtrl.text = tpl['rate'].toString();
+      }
+      _rentScheduleMode = tpl['rentScheduleMode']?.toString() ?? 'FIXED';
+      _rentFreeCtrl.text = tpl['rentFree']?.toString() ?? '';
+      _escalationRateCtrl.text = tpl['escalationRate']?.toString() ?? '';
+      _escalationFreqCtrl.text = (tpl['escalationFreq']?.toString() ?? '').isNotEmpty
+          ? tpl['escalationFreq'].toString()
+          : '12';
+      _advanceAdjustedPeriodsCtrl.text =
+          tpl['advanceAdjustedPeriods']?.toString() ?? '';
+      _blockedGstCtrl.text = tpl['blockedGst']?.toString() ?? '';
+      _recoverableGstCtrl.text = (tpl['recoverableGst']?.toString() ?? '').isNotEmpty
+          ? tpl['recoverableGst'].toString()
+          : '18';
+      _tds194ICtrl.text = (tpl['tds194I']?.toString() ?? '').isNotEmpty
+          ? tpl['tds194I'].toString()
+          : '10';
+      _combineNonLease = tpl['combineNonLease'] == true;
+      final start = parseFlexibleDate(_commencementCtrl.text);
+      final term = int.tryParse(_termCtrl.text.trim());
+      if (start != null && term != null && term > 0) {
+        _endDateCtrl.text = formatDateDdMmYyyy(computeInclusiveEndDate(start, term));
+      }
+    });
+    _isSyncingTenure = false;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Applied template "${tpl['name']}" — enter Title, Start Date & Rent'),
+        backgroundColor: const Color(0xFF4F46E5),
+      ),
+    );
+  }
+
+  void _cloneContractToForm(LeaseContractModel c) {
+    _isSyncingTenure = true;
+    for (final s in _slabRows) {
+      s.dispose();
+    }
+    _slabRows.clear();
+    setState(() {
+      _editingContractId = null;
+      _showCreateForm = true;
+      _titleCtrl.text = '${c.title} (Copy)';
+      _refCtrl.text = c.contractReference.isNotEmpty ? '${c.contractReference}-COPY' : '';
+      _vendorCtrl.text = c.vendor ?? '';
+      _termCtrl.text = c.termMonths.toString();
+      _rentCtrl.text = formatInr(c.monthlyPayment);
+      _rateCtrl.text = c.discountRate.toString();
+      _commencementCtrl.text = formatDateDdMmYyyy(c.commencementDate);
+      _endDateCtrl.text = formatDateDdMmYyyy(
+        c.endDate ??
+            (c.commencementDate != null && c.termMonths > 0
+                ? computeInclusiveEndDate(c.commencementDate!, c.termMonths)
+                : null),
+      );
+      _hasEarlierPossession = c.possessionDate != null;
+      _possessionDateCtrl.text = formatDateDdMmYyyy(c.possessionDate);
+      _advanceAdjustedPeriodsCtrl.text =
+          c.advanceAdjustedPeriods > 0 ? c.advanceAdjustedPeriods.toString() : '';
+      _rentScheduleMode =
+          c.rentSlabs.isNotEmpty ? 'CUSTOM_SLABS' : c.rentScheduleMode;
+      for (final s in c.rentSlabs) {
+        _slabRows.add(
+          _RentSlabRowState(
+            from: formatDateStrDdMmYyyy(s.fromDate),
+            to: formatDateStrDdMmYyyy(s.toDate),
+            amount: formatInr(s.amount),
+            label: s.label,
+          ),
+        );
+      }
+      _depositCtrl.text = c.securityDeposit > 0 ? formatInr(c.securityDeposit) : '';
+      _depositRateCtrl.text = c.securityDepositRate?.toString() ?? '';
+      _directCostsCtrl.text = c.initialDirectCosts > 0 ? formatInr(c.initialDirectCosts) : '';
+      _incentivesCtrl.text = c.leaseIncentives > 0 ? formatInr(c.leaseIncentives) : '';
+      _restorationCtrl.text = c.restorationCosts > 0 ? formatInr(c.restorationCosts) : '';
+      _restorationRateCtrl.text = c.restorationDiscountRate?.toString() ?? '';
+      _extensionCtrl.text = c.extensionMonths > 0 ? c.extensionMonths.toString() : '';
+      _extensionCertain = c.extensionReasonablyCertain;
+      _rentFreeCtrl.text = c.rentFreePeriods > 0 ? c.rentFreePeriods.toString() : '';
+      _escalationRateCtrl.text = c.escalationRate > 0 ? c.escalationRate.toString() : '';
+      _escalationFreqCtrl.text = c.escalationFrequencyMonths.toString();
+      _nonLeaseCamCtrl.text = c.nonLeaseComponent > 0 ? formatInr(c.nonLeaseComponent) : '';
+      _combineNonLease = c.combineNonLeaseComponents;
+      _blockedGstCtrl.text = c.nonRecoverableGstRate > 0 ? c.nonRecoverableGstRate.toString() : '';
+      _selectedScope = c.scope;
+      _selectedFrequency = c.paymentFrequency;
+      _selectedPaymentTiming = c.paymentTiming;
+      _customPaymentDay = c.paymentDayOfMonth;
+      _selectedIbrType = c.ibrType;
+    });
+    _isSyncingTenure = false;
   }
 
   @override
@@ -191,8 +465,217 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
 
   void _syncSlabBoundaries(DateTime start, DateTime end) {
     if (_slabRows.isEmpty) return;
+    _isSyncingSlab = true;
     _slabRows.first.fromCtrl.text = formatDateDdMmYyyy(start);
     _slabRows.last.toCtrl.text = formatDateDdMmYyyy(end);
+    _refreshSlabMonths(0);
+    _refreshSlabMonths(_slabRows.length - 1);
+    _isSyncingSlab = false;
+  }
+
+  void _refreshSlabMonths(int index) {
+    if (index < 0 || index >= _slabRows.length) return;
+    final s = parseFlexibleDate(_slabRows[index].fromCtrl.text);
+    final e = parseFlexibleDate(_slabRows[index].toCtrl.text);
+    if (s != null && e != null && !e.isBefore(s)) {
+      final t = computeTenureSummary(s, e);
+      _slabRows[index].monthsCtrl.text = t.months > 0 ? t.months.toString() : '';
+    }
+  }
+
+  void _onSlabFromChanged(int index, DateTime? picked) {
+    if (_isSyncingSlab) return;
+    _isSyncingSlab = true;
+    if (picked != null) {
+      _slabRows[index].fromCtrl.text = formatDateDdMmYyyy(picked);
+    }
+    final d = picked ?? parseFlexibleDate(_slabRows[index].fromCtrl.text);
+    if (d != null) {
+      if (index > 0) {
+        final prevEnd = DateTime(d.year, d.month, d.day - 1);
+        _slabRows[index - 1].toCtrl.text = formatDateDdMmYyyy(prevEnd);
+        _refreshSlabMonths(index - 1);
+      }
+      _refreshSlabMonths(index);
+    }
+    _isSyncingSlab = false;
+    setState(() {});
+  }
+
+  void _onSlabMonthsChanged(int index, String raw) {
+    if (_isSyncingSlab) return;
+    final mos = int.tryParse(raw.trim());
+    final start = parseFlexibleDate(_slabRows[index].fromCtrl.text);
+    if (mos == null || mos <= 0 || start == null) return;
+    _isSyncingSlab = true;
+    final newEnd = computeInclusiveEndDate(start, mos);
+    _slabRows[index].toCtrl.text = formatDateDdMmYyyy(newEnd);
+    if (index + 1 < _slabRows.length) {
+      final nextStart = DateTime(newEnd.year, newEnd.month, newEnd.day + 1);
+      _slabRows[index + 1].fromCtrl.text = formatDateDdMmYyyy(nextStart);
+      _refreshSlabMonths(index + 1);
+    } else {
+      // Last slab months changed -> also sync Lease End Date & Tenure!
+      _isSyncingTenure = true;
+      _endDateCtrl.text = formatDateDdMmYyyy(newEnd);
+      final leaseStart = parseFlexibleDate(_commencementCtrl.text);
+      if (leaseStart != null && !newEnd.isBefore(leaseStart)) {
+        _termCtrl.text = computeTenureSummary(leaseStart, newEnd).months.toString();
+      }
+      _isSyncingTenure = false;
+    }
+    _isSyncingSlab = false;
+    setState(() {});
+  }
+
+  void _onSlabToChanged(int index, DateTime? picked) {
+    if (_isSyncingSlab) return;
+    _isSyncingSlab = true;
+    if (picked != null) {
+      _slabRows[index].toCtrl.text = formatDateDdMmYyyy(picked);
+    }
+    final d = picked ?? parseFlexibleDate(_slabRows[index].toCtrl.text);
+    if (d != null) {
+      _refreshSlabMonths(index);
+      if (index + 1 < _slabRows.length) {
+        final nextStart = DateTime(d.year, d.month, d.day + 1);
+        _slabRows[index + 1].fromCtrl.text = formatDateDdMmYyyy(nextStart);
+        _refreshSlabMonths(index + 1);
+      }
+    }
+    _isSyncingSlab = false;
+    setState(() {});
+  }
+
+  Future<void> _showPasteSlabsDialog() async {
+    final pasteCtrl = TextEditingController();
+    final rawText = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Paste Rent Schedule from Excel'),
+        content: SizedBox(
+          width: 560,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Copy rows directly from Excel and paste below (Tab or Comma separated).\n'
+                'Formats accepted:\n'
+                '• From Date | To Date | Rent (₹) | Remark\n'
+                '• From Date | Rent (₹)  (To Dates auto-chain to the next slab & Lease End Date)',
+                style: TextStyle(fontSize: 12.5, color: Color(0xFF475569), height: 1.4),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: pasteCtrl,
+                maxLines: 8,
+                decoration: const InputDecoration(
+                  hintText:
+                      '01-04-2019\t31-10-2021\t1,39,475\tBase Rent\n'
+                      '01-11-2021\t31-10-2023\t1,60,396\t1st Escalation\n'
+                      '01-11-2023\t31-10-2025\t1,84,456\t2nd Escalation\n'
+                      '01-11-2025\t31-12-2027\t2,12,124\tFinal Slab',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton.icon(
+            onPressed: () => Navigator.pop(ctx, pasteCtrl.text),
+            icon: const Icon(Icons.paste, size: 16),
+            label: const Text('Apply Slabs'),
+          ),
+        ],
+      ),
+    );
+    pasteCtrl.dispose();
+    if (rawText == null || rawText.trim().isEmpty) return;
+
+    final parsedRows = <({DateTime from, DateTime? to, double amount, String label})>[];
+    for (final rawLine in rawText.split(RegExp(r'\r?\n'))) {
+      final line = rawLine.trim();
+      if (line.isEmpty) continue;
+      final cols = line.contains('\t')
+          ? line.split('\t').map((e) => e.trim()).toList()
+          : line.split(',').map((e) => e.trim()).toList();
+      if (cols.length < 2) continue;
+
+      final from = parseFlexibleDate(cols[0]);
+      if (from == null) continue; // skip header row automatically
+
+      final secondAsDate = parseFlexibleDate(cols[1]);
+      if (secondAsDate != null && cols.length >= 3) {
+        final amt = parseInrOrZero(cols[2]);
+        final label = cols.length >= 4 ? cols[3] : '';
+        parsedRows.add((from: from, to: secondAsDate, amount: amt, label: label));
+      } else {
+        final amt = parseInrOrZero(cols[1]);
+        final label = cols.length >= 3 ? cols[2] : '';
+        parsedRows.add((from: from, to: null, amount: amt, label: label));
+      }
+    }
+
+    if (parsedRows.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Could not detect any valid date + rent rows. Use DD-MM-YYYY dates.'),
+          backgroundColor: Colors.redAccent,
+        ),
+      );
+      return;
+    }
+
+    parsedRows.sort((a, b) => a.from.compareTo(b.from));
+    final leaseEnd = parseFlexibleDate(_endDateCtrl.text);
+
+    _isSyncingTenure = true;
+    for (final s in _slabRows) {
+      s.dispose();
+    }
+    _slabRows.clear();
+
+    for (int i = 0; i < parsedRows.length; i++) {
+      final cur = parsedRows[i];
+      DateTime? effectiveTo = cur.to;
+      if (effectiveTo == null) {
+        if (i + 1 < parsedRows.length) {
+          final nxt = parsedRows[i + 1].from;
+          effectiveTo = DateTime(nxt.year, nxt.month, nxt.day - 1);
+        } else {
+          effectiveTo = leaseEnd;
+        }
+      }
+      _slabRows.add(
+        _RentSlabRowState(
+          from: formatDateDdMmYyyy(cur.from),
+          to: formatDateDdMmYyyy(effectiveTo),
+          amount: formatInr(cur.amount),
+          label: cur.label.isNotEmpty
+              ? cur.label
+              : (cur.amount == 0 ? 'Rent-Free Holiday' : (i == 0 ? 'Base Rent' : 'Escalation $i')),
+        ),
+      );
+    }
+
+    // Sync lease start/end/tenure if blank or from pasted schedule
+    _commencementCtrl.text = formatDateDdMmYyyy(parsedRows.first.from);
+    final lastTo = parseFlexibleDate(_slabRows.last.toCtrl.text);
+    if (lastTo != null) {
+      _endDateCtrl.text = formatDateDdMmYyyy(lastTo);
+      _termCtrl.text = computeTenureSummary(parsedRows.first.from, lastTo).months.toString();
+    }
+    _rentCtrl.text = formatInr(parsedRows.first.amount);
+    _rentScheduleMode = 'CUSTOM_SLABS';
+    _isSyncingTenure = false;
+    setState(() {});
   }
 
   void _ensureInitialSlabs() {
@@ -211,30 +694,6 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
         label: 'Base Rent',
       ),
     );
-  }
-
-  void _onSlabFromChanged(int index, DateTime? picked) {
-    if (picked != null) {
-      _slabRows[index].fromCtrl.text = formatDateDdMmYyyy(picked);
-    }
-    final d = picked ?? parseFlexibleDate(_slabRows[index].fromCtrl.text);
-    if (d != null && index > 0) {
-      final prevEnd = DateTime(d.year, d.month, d.day - 1);
-      _slabRows[index - 1].toCtrl.text = formatDateDdMmYyyy(prevEnd);
-    }
-    setState(() {});
-  }
-
-  void _onSlabToChanged(int index, DateTime? picked) {
-    if (picked != null) {
-      _slabRows[index].toCtrl.text = formatDateDdMmYyyy(picked);
-    }
-    final d = picked ?? parseFlexibleDate(_slabRows[index].toCtrl.text);
-    if (d != null && index + 1 < _slabRows.length) {
-      final nextStart = DateTime(d.year, d.month, d.day + 1);
-      _slabRows[index + 1].fromCtrl.text = formatDateDdMmYyyy(nextStart);
-    }
-    setState(() {});
   }
 
   void _addSlabRow({bool isRentFree = false}) {
@@ -754,6 +1213,21 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
     }
   }
 
+  Future<void> _downloadBulkTemplate() async {
+    try {
+      await LeaseApiService.downloadBulkExcelTemplate();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Downloaded 2-sheet Excel template (Leases + Rent_Slabs)'),
+          backgroundColor: Color(0xFF10B981),
+        ),
+      );
+    } catch (_) {
+      LeaseApiService.downloadTemplate();
+    }
+  }
+
   Future<void> _uploadCSV() async {
     final subData = ref.read(subscriptionProvider).value;
     if (subData == null) return;
@@ -771,130 +1245,256 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
     }
 
     try {
-      FilePickerResult? result = await FilePicker.platform.pickFiles(
+      final result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
-        allowedExtensions: ['csv'],
+        allowedExtensions: ['xlsx', 'xls', 'csv'],
         withData: true,
       );
+      if (result == null || result.files.single.bytes == null) return;
 
-      if (result != null && result.files.single.bytes != null) {
-        setState(() => _isLoading = true);
-        final csvString = utf8.decode(result.files.single.bytes!);
-        final lines = csvString
-            .split('\n')
-            .where((l) => l.trim().isNotEmpty)
-            .toList();
+      setState(() => _isLoading = true);
+      final file = result.files.single;
+      final isCsv = file.name.toLowerCase().endsWith('.csv');
+      final parsed = await LeaseApiService.parseBulkWorkbook(
+        fileName: file.name,
+        fileBase64: isCsv ? null : base64Encode(file.bytes!),
+        csvText: isCsv ? utf8.decode(file.bytes!) : null,
+      );
 
-        if (lines.length > 1) {
-          final headers = lines[0].split(',').map((e) => e.trim()).toList();
-          List<Map<String, dynamic>> leases = [];
+      final leases = ((parsed['leases'] as List?) ?? [])
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+      final warnings = ((parsed['warnings'] as List?) ?? [])
+          .map((e) => e.toString())
+          .toList();
+      final slabCount = ((parsed['slabCount'] as num?) ?? 0).toInt();
 
-          final portfolio = ref.read(leaseContractsProvider);
-          final maxLimit = subData.currentPlan.maxLeases;
+      final portfolio = ref.read(leaseContractsProvider);
+      final maxLimit = subData.currentPlan.maxLeases;
+      if (portfolio.length + leases.length > maxLimit) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Importing ${leases.length} leases would exceed your plan limit ($maxLimit).',
+            ),
+            backgroundColor: Colors.red,
+          ),
+        );
+        return;
+      }
 
-          if (portfolio.length + (lines.length - 1) > maxLimit) {
-            if (!mounted) return;
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text('Bulk import would exceed your contract limits.'),
-                backgroundColor: Colors.red,
-              ),
-            );
-            setState(() => _isLoading = false);
-            return;
-          }
+      if (!mounted) return;
+      setState(() => _isLoading = false);
 
-          for (int i = 1; i < lines.length; i++) {
-            final row = lines[i].split(',');
-            Map<String, dynamic> leaseData = {};
-            for (int j = 0; j < headers.length; j++) {
-              if (j < row.length) {
-                leaseData[headers[j]] = row[j].trim();
-              }
-            }
-            if (leaseData['title']?.isNotEmpty ?? false) {
-              leases.add(leaseData);
-            }
-          }
-
-          final apiResults = await LeaseApiService.bulkCalculate(leases);
-
-          List<LeaseContractModel> newContracts = [];
-          for (var i = 0; i < apiResults.length; i++) {
-            final res = apiResults[i];
-            if (res['status'] == 'success') {
-              final raw = leases[i];
-              String status = 'ACTIVE';
-              List<LeaseModificationRecord> modHistory = [];
-
-              if (res['modificationHistory'] != null &&
-                  (res['modificationHistory'] as List).isNotEmpty) {
-                status = 'MODIFIED';
-                for (final m in (res['modificationHistory'] as List)) {
-                  final map = m as Map<String, dynamic>;
-                  modHistory.add(
-                    LeaseModificationRecord(
-                      effectiveDate: DateTime.now(),
-                      effectivePeriod: (map['effectivePeriod'] as num).toInt(),
-                      previousLiability:
-                          ((map['previousLiability'] as num?) ?? 0).toDouble(),
-                      newLiability:
-                          ((map['newLiability'] as num?) ?? 0).toDouble(),
-                      rouAdjustment:
-                          ((map['rouAdjustment'] as num?) ?? 0).toDouble(),
-                      previousIBR:
-                          ((map['previousIBR'] as num?) ?? 0).toDouble(),
-                      newIBR: ((map['newIBR'] as num?) ?? 0).toDouble(),
-                      reason: map['reason']?.toString() ?? 'Bulk CSV Import',
+      // Show Validation Preview Dialog before computing all leases
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('Preview Bulk Import — ${file.name}'),
+          content: SizedBox(
+            width: 720,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
+                    children: [
+                      _chip('Leases Found', '${leases.length}', const Color(0xFF4F46E5)),
+                      _chip('Custom Rent Slabs', '$slabCount', const Color(0xFF10B981)),
+                      if (warnings.isNotEmpty)
+                        _chip('Warnings', '${warnings.length}', const Color(0xFFF59E0B)),
+                    ],
+                  ),
+                  if (warnings.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFFBEB),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xFFFDE68A)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: warnings
+                            .take(6)
+                            .map(
+                              (w) => Text(
+                                '• $w',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  color: Color(0xFF92400E),
+                                ),
+                              ),
+                            )
+                            .toList(),
+                      ),
                     ),
-                  );
-                }
-              }
+                  ],
+                  const SizedBox(height: 14),
+                  SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: DataTable(
+                      headingRowHeight: 36,
+                      dataRowMinHeight: 34,
+                      dataRowMaxHeight: 40,
+                      columns: const [
+                        DataColumn(label: Text('Lease')),
+                        DataColumn(label: Text('Start → End')),
+                        DataColumn(label: Text('Timing')),
+                        DataColumn(label: Text('Base Rent / Slabs')),
+                        DataColumn(label: Text('Rate')),
+                      ],
+                      rows: leases.take(15).map((l) {
+                        final slabs = (l['rentSlabs'] as List?) ?? const [];
+                        return DataRow(
+                          cells: [
+                            DataCell(Text(l['title']?.toString() ?? 'Untitled')),
+                            DataCell(
+                              Text(
+                                '${formatDateStrDdMmYyyy(l['commencementDate'])} → ${l['endDate'] != null ? formatDateStrDdMmYyyy(l['endDate']) : '${l['leaseTermMonths'] ?? 36}m'}',
+                              ),
+                            ),
+                            DataCell(Text(l['paymentTiming']?.toString() ?? 'END')),
+                            DataCell(
+                              Text(
+                                slabs.isNotEmpty
+                                    ? '₹${formatInr((l['monthlyPayment'] as num?) ?? 0)} (${slabs.length} slabs)'
+                                    : '₹${formatInr((l['monthlyPayment'] as num?) ?? 0)}',
+                              ),
+                            ),
+                            DataCell(Text('${l['initialDiscountRate'] ?? 8.5}%')),
+                          ],
+                        );
+                      }).toList(),
+                    ),
+                  ),
+                  if (leases.length > 15)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        '...and ${leases.length - 15} more leases ready to compute.',
+                        style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton.icon(
+              onPressed: () => Navigator.pop(ctx, true),
+              icon: const Icon(Icons.calculate, size: 16),
+              label: Text('Compute & Import ${leases.length} Leases'),
+            ),
+          ],
+        ),
+      );
 
-              newContracts.add(
-                LeaseContractModel(
-                  title: res['title'] ?? 'Imported Lease',
-                  vendor: raw['vendor'] ?? '',
-                  termMonths: res['termMonths'] ?? 36,
-                  monthlyPayment: (res['monthlyPayment'] as num?)?.toDouble() ?? 0,
-                  discountRate: (res['discountRate'] as num?)?.toDouble() ?? 0,
-                  initialLiability: (res['initialLiability'] as num).toDouble(),
-                  initialROU: (res['initialROU'] as num).toDouble(),
-                  schedule: (res['schedule'] as List)
-                      .cast<Map<String, dynamic>>(),
-                  commencementDate: raw['commencementDate'] != null
-                      ? DateTime.tryParse(raw['commencementDate'])
-                      : DateTime.now(),
-                  scope: raw['scope']?.toUpperCase() ?? 'PROPERTY',
-                  paymentFrequency:
-                      raw['paymentFrequency']?.toUpperCase() ?? 'MONTHLY',
-                  paymentTiming: raw['paymentTiming']?.toUpperCase() ?? 'END',
-                  ibrType: raw['ibrType']?.toUpperCase() ?? 'ANNUALISED',
-                  securityDeposit:
-                      double.tryParse(raw['securityDeposit'] ?? '0') ?? 0,
-                  initialDirectCosts:
-                      double.tryParse(raw['initialDirectCosts'] ?? '0') ?? 0,
-                  leaseIncentives:
-                      double.tryParse(raw['leaseIncentives'] ?? '0') ?? 0,
-                  restorationCosts:
-                      double.tryParse(raw['restorationCosts'] ?? '0') ?? 0,
-                  status: status,
-                  modificationHistory: modHistory,
+      if (confirmed != true) return;
+
+      setState(() => _isLoading = true);
+      final apiResults = await LeaseApiService.bulkCalculate(leases);
+
+      final newContracts = <LeaseContractModel>[];
+      for (var i = 0; i < apiResults.length; i++) {
+        final res = apiResults[i];
+        if (res['status'] == 'success') {
+          final raw = leases[i];
+          String status = 'ACTIVE';
+          final modHistory = <LeaseModificationRecord>[];
+
+          if (res['modificationHistory'] != null &&
+              (res['modificationHistory'] as List).isNotEmpty) {
+            status = 'MODIFIED';
+            for (final m in (res['modificationHistory'] as List)) {
+              final map = m as Map<String, dynamic>;
+              modHistory.add(
+                LeaseModificationRecord(
+                  effectiveDate: DateTime.now(),
+                  effectivePeriod: (map['effectivePeriod'] as num).toInt(),
+                  previousLiability:
+                      ((map['previousLiability'] as num?) ?? 0).toDouble(),
+                  newLiability:
+                      ((map['newLiability'] as num?) ?? 0).toDouble(),
+                  rouAdjustment:
+                      ((map['rouAdjustment'] as num?) ?? 0).toDouble(),
+                  previousIBR: ((map['previousIBR'] as num?) ?? 0).toDouble(),
+                  newIBR: ((map['newIBR'] as num?) ?? 0).toDouble(),
+                  reason: map['reason']?.toString() ?? 'Bulk Import Modification',
                 ),
               );
             }
           }
 
-          ref.read(leaseContractsProvider.notifier).addContracts(newContracts);
-          if (!mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Imported ${newContracts.length} leases'),
-              backgroundColor: Colors.green,
+          final rawSlabs = (res['rentSlabs'] as List?) ?? (raw['rentSlabs'] as List?) ?? const [];
+          final slabModels = rawSlabs
+              .map((s) => RentSlabModel.fromJson(Map<String, dynamic>.from(s as Map)))
+              .toList();
+
+          newContracts.add(
+            LeaseContractModel(
+              title: res['title']?.toString() ?? 'Imported Lease',
+              contractReference: res['contractReference']?.toString() ?? '',
+              vendor: res['vendor']?.toString() ?? raw['vendor']?.toString() ?? '',
+              termMonths: ((res['termMonths'] as num?) ?? 36).toInt(),
+              monthlyPayment: ((res['monthlyPayment'] as num?) ?? 0).toDouble(),
+              discountRate: ((res['discountRate'] as num?) ?? 0).toDouble(),
+              initialLiability: ((res['initialLiability'] as num?) ?? 0).toDouble(),
+              initialROU: ((res['initialROU'] as num?) ?? 0).toDouble(),
+              schedule: (res['schedule'] as List)
+                  .map((e) => Map<String, dynamic>.from(e as Map))
+                  .toList(),
+              commencementDate: parseFlexibleDate(
+                (res['commencementDate'] ?? raw['commencementDate'])?.toString(),
+              ) ?? DateTime.now(),
+              endDate: parseFlexibleDate(
+                (res['endDate'] ?? raw['endDate'])?.toString(),
+              ),
+              rentScheduleMode: slabModels.isNotEmpty ? 'CUSTOM_SLABS' : 'FIXED',
+              rentSlabs: slabModels,
+              advanceAdjustedPeriods:
+                  ((res['advanceAdjustedPeriods'] as num?) ?? 0).toInt(),
+              scope: (res['scope'] ?? raw['scope'] ?? 'PROPERTY').toString().toUpperCase(),
+              paymentFrequency:
+                  (res['paymentFrequency'] ?? raw['paymentFrequency'] ?? 'MONTHLY')
+                      .toString()
+                      .toUpperCase(),
+              paymentTiming:
+                  (res['paymentTiming'] ?? raw['paymentTiming'] ?? 'END')
+                      .toString()
+                      .toUpperCase(),
+              ibrType: (res['ibrType'] ?? raw['ibrType'] ?? 'ANNUALISED')
+                  .toString()
+                  .toUpperCase(),
+              securityDeposit: ((res['securityDeposit'] as num?) ?? 0).toDouble(),
+              initialDirectCosts: ((res['initialDirectCosts'] as num?) ?? 0).toDouble(),
+              leaseIncentives: ((res['leaseIncentives'] as num?) ?? 0).toDouble(),
+              restorationCosts: ((res['restorationCosts'] as num?) ?? 0).toDouble(),
+              status: status,
+              modificationHistory: modHistory,
             ),
           );
         }
       }
+
+      ref.read(leaseContractsProvider.notifier).addContracts(newContracts);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Imported ${newContracts.length} lease(s) successfully'),
+          backgroundColor: const Color(0xFF10B981),
+        ),
+      );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -904,7 +1504,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
         ),
       );
     } finally {
-      setState(() => _isLoading = false);
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
@@ -963,7 +1563,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
             double pvLiability = c.initialLiability; // fallback
             double pvRou = c.initialROU; // fallback
 
-            // Find current carrying amounts based on termDate (frequency-aware)
+            // Find carrying amounts using exact same logic as terminateContract (zero off-by-1 drift)
             if (c.schedule.isNotEmpty && c.commencementDate != null) {
               final int divisor = c.paymentFrequency == 'ANNUAL'
                   ? 12
@@ -976,15 +1576,20 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                   (termDate.year - c.commencementDate!.year) * 12 +
                   termDate.month -
                   c.commencementDate!.month;
-              final int periodIdx =
-                  (monthsElapsed / divisor).floor().clamp(
-                    0,
-                    c.schedule.length - 1,
-                  );
+              final int keepCount =
+                  (monthsElapsed / divisor).floor().clamp(0, c.schedule.length);
 
-              final row = c.schedule[periodIdx];
-              pvLiability = (row['openingBalance'] as num?)?.toDouble() ?? c.initialLiability;
-              pvRou = (row['openingRou'] as num?)?.toDouble() ?? c.initialROU;
+              if (keepCount > 0) {
+                final lastRow = c.schedule[keepCount - 1];
+                pvLiability =
+                    (lastRow['closingBalance'] as num?)?.toDouble() ??
+                    c.initialLiability;
+                pvRou =
+                    (lastRow['closingRou'] as num?)?.toDouble() ?? c.initialROU;
+              } else {
+                pvLiability = c.initialLiability;
+                pvRou = c.initialROU;
+              }
             }
 
             double gainLoss = pvLiability - pvRou - penalty;
@@ -1165,6 +1770,23 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                 ElevatedButton(
                   style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
                   onPressed: () {
+                    // Enforce ICFR Period Close Lock if configured
+                    final lockedIso = readLocalStorage('fintools_period_lock_until');
+                    if (lockedIso != null && lockedIso.isNotEmpty) {
+                      final lockedDt = DateTime.tryParse(lockedIso);
+                      if (lockedDt != null && !termDate.isAfter(lockedDt)) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              'Period is locked up to ${formatDateDdMmYyyy(lockedDt)}. Choose a termination date after the lock date.',
+                            ),
+                            backgroundColor: const Color(0xFFEF4444),
+                          ),
+                        );
+                        return;
+                      }
+                    }
+
                     // Record termination via provider
                     ref
                         .read(leaseContractsProvider.notifier)
@@ -1338,14 +1960,14 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                 runSpacing: 10,
                 children: [
                   OutlinedButton.icon(
-                    onPressed: LeaseApiService.downloadTemplate,
+                    onPressed: _downloadBulkTemplate,
                     icon: const Icon(Icons.download, size: 18),
-                    label: const Text('CSV Template'),
+                    label: const Text('Excel Template (200+)'),
                   ),
                   OutlinedButton.icon(
                     onPressed: _uploadCSV,
                     icon: const Icon(Icons.upload_file, size: 18),
-                    label: const Text('Import CSV'),
+                    label: const Text('Import Excel / CSV'),
                     style: OutlinedButton.styleFrom(
                       foregroundColor: const Color(0xFF4F46E5),
                       side: const BorderSide(color: Color(0xFF4F46E5)),
@@ -1410,8 +2032,11 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
           children: [
             Padding(
               padding: const EdgeInsets.all(24),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 12,
+                runSpacing: 8,
                 children: [
                   Text(
                     _editingContractId != null
@@ -1423,9 +2048,61 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                       color: Color(0xFF0F172A),
                     ),
                   ),
-                  IconButton(
-                    icon: const Icon(Icons.close),
-                    onPressed: _resetForm,
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (_savedTemplates.isNotEmpty) ...[
+                        PopupMenuButton<Map<String, dynamic>>(
+                          tooltip: 'Load a saved company lease template',
+                          onSelected: _applySavedTemplate,
+                          itemBuilder: (_) => _savedTemplates
+                              .map(
+                                (t) => PopupMenuItem<Map<String, dynamic>>(
+                                  value: t,
+                                  child: Text(t['name']?.toString() ?? 'Template'),
+                                ),
+                              )
+                              .toList(),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFEEF2FF),
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: const Color(0xFFC7D2FE)),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.bookmarks_outlined, size: 16, color: Color(0xFF4F46E5)),
+                                SizedBox(width: 6),
+                                Text(
+                                  'Use Saved Template',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: Color(0xFF4F46E5),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      OutlinedButton.icon(
+                        onPressed: _showSaveTemplateDialog,
+                        icon: const Icon(Icons.bookmark_add_outlined, size: 16),
+                        label: const Text('Save as Template'),
+                      ),
+                      const SizedBox(width: 4),
+                      IconButton(
+                        icon: const Icon(Icons.close),
+                        onPressed: _resetForm,
+                      ),
+                    ],
                   ),
                 ],
               ),
@@ -1461,6 +2138,23 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                         ['PROPERTY', 'VEHICLE', 'EQUIPMENT', 'OTHER'],
                         (val) => setState(() => _selectedScope = val!),
                       ),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+                  const Text(
+                    'Lease Period (Auto-Linked: edit End Date or Months — the other updates automatically)',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFF334155),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  ResponsiveGrid(
+                    desktopCols: 3,
+                    tabletCols: 2,
+                    mobileCols: 1,
+                    children: [
                       _dateField(
                         'Lease Start Date (DD-MM-YYYY) *',
                         _commencementCtrl,
@@ -1472,6 +2166,11 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                         _endDateCtrl,
                         hintText: '31-12-2027',
                         onChanged: _onEndDateChanged,
+                      ),
+                      _field(
+                        'Lease Tenure (Months) *',
+                        _termCtrl,
+                        isNumber: true,
                       ),
                     ],
                   ),
@@ -1555,7 +2254,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
 
                   const SizedBox(height: 28),
                   const Text(
-                    'Tenure & Payment Settings',
+                    'Payment & Discount Rate',
                     style: TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w600,
@@ -1568,11 +2267,6 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                     tabletCols: 2,
                     mobileCols: 1,
                     children: [
-                      _field(
-                        'Lease Tenure (Months) *',
-                        _termCtrl,
-                        isNumber: true,
-                      ),
                       _dropdown(
                         'How often do you pay?',
                         _selectedFrequency,
@@ -1618,7 +2312,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                   _buildRentScheduleBuilder(),
                   const SizedBox(height: 28),
                   const Text(
-                    'Additional Components (Optional)',
+                    'Deposits, Advances & Upfront Costs (Optional)',
                     style: TextStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w600,
@@ -1632,47 +2326,59 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                     mobileCols: 1,
                     children: [
                       _field(
-                        'Security Deposit (₹)',
+                        'Refundable Security Deposit (₹)',
                         _depositCtrl,
                         isNumber: true,
+                        onChanged: (_) => setState(() {}),
                       ),
-                      _field(
-                        'Direct Costs (₹)',
-                        _directCostsCtrl,
-                        isNumber: true,
-                      ),
-                      _field(
-                        'Incentives (₹)',
-                        _incentivesCtrl,
-                        isNumber: true,
-                      ),
-                      _field(
-                        'Restoration Future Cost (₹)',
-                        _restorationCtrl,
-                        isNumber: true,
-                      ),
-                      _field(
-                        'Extension Option (Months)',
-                        _extensionCtrl,
-                        isNumber: true,
-                      ),
+                      if (parseInrOrZero(_depositCtrl.text) > 0)
+                        _field(
+                          'Deposit Discount / Market Rate (% p.a.)',
+                          _depositRateCtrl,
+                          isNumber: true,
+                          hintText: 'Defaults to borrowing rate',
+                        ),
                       _field(
                         'Upfront Prepaid Rent (₹)',
                         _prepaidRentCtrl,
                         isNumber: true,
                       ),
                       _field(
-                        'Advance Rent Adjusted in Final Months (Periods)',
+                        'Advance Rent Adjusted in Final Months',
                         _advanceAdjustedPeriodsCtrl,
                         isNumber: true,
+                        hintText: 'e.g. 3 (last 3 mos ₹0)',
                       ),
+                      _field(
+                        'Direct Costs / Brokerage / Stamp Duty (₹)',
+                        _directCostsCtrl,
+                        isNumber: true,
+                      ),
+                      _field(
+                        'Landlord Incentives Received (₹)',
+                        _incentivesCtrl,
+                        isNumber: true,
+                      ),
+                      _field(
+                        'End-of-Lease Restoration / De-fit Cost (₹)',
+                        _restorationCtrl,
+                        isNumber: true,
+                        onChanged: (_) => setState(() {}),
+                      ),
+                      if (parseInrOrZero(_restorationCtrl.text) > 0)
+                        _field(
+                          'Restoration Discount Rate (% p.a.)',
+                          _restorationRateCtrl,
+                          isNumber: true,
+                          hintText: 'Defaults to borrowing rate',
+                        ),
                     ],
                   ),
                   const SizedBox(height: 24),
                   ExpansionTile(
                     tilePadding: EdgeInsets.zero,
                     title: const Text(
-                      'Ind AS 116 Advanced Terms (Escalations, Exemptions, Options & Indian Tax)',
+                      'Optional Clauses, CAM, Tax & Exemptions (Only if applicable)',
                       style: TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w600,
@@ -1686,114 +2392,185 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                         tabletCols: 2,
                         mobileCols: 1,
                         children: [
-                          _field(
-                            'Rent-Free Periods',
-                            _rentFreeCtrl,
-                            isNumber: true,
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _field(
+                                'Renewal / Extension Option (Months)',
+                                _extensionCtrl,
+                                isNumber: true,
+                                onChanged: (_) => setState(() {}),
+                              ),
+                              if ((int.tryParse(_extensionCtrl.text.trim()) ?? 0) > 0)
+                                CheckboxListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  dense: true,
+                                  controlAffinity: ListTileControlAffinity.leading,
+                                  value: _extensionCertain,
+                                  onChanged: (v) =>
+                                      setState(() => _extensionCertain = v == true),
+                                  title: const Text(
+                                    'Include in lease term (reasonably certain)',
+                                    style: TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _field(
+                                'Non-Lease / CAM Maintenance (₹ per period)',
+                                _nonLeaseCamCtrl,
+                                isNumber: true,
+                                onChanged: (_) => setState(() {}),
+                              ),
+                              if (parseInrOrZero(_nonLeaseCamCtrl.text) > 0)
+                                CheckboxListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  dense: true,
+                                  controlAffinity: ListTileControlAffinity.leading,
+                                  value: !_combineNonLease,
+                                  onChanged: (v) => setState(
+                                    () => _combineNonLease = !(v ?? true),
+                                  ),
+                                  title: const Text(
+                                    'Exclude CAM from lease liability',
+                                    style: TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                            ],
                           ),
                           _field(
-                            'Escalation Rate (%)',
-                            _escalationRateCtrl,
-                            isNumber: true,
-                          ),
-                          _field(
-                            'Escalation Freq (Months)',
-                            _escalationFreqCtrl,
-                            isNumber: true,
-                          ),
-                          _field(
-                            'Non-Lease / CAM Component (₹)',
-                            _nonLeaseCamCtrl,
-                            isNumber: true,
-                          ),
-                          _field(
-                            'Non-Recoverable / Blocked GST (%)',
+                            'Blocked / Non-Recoverable GST (%)',
                             _blockedGstCtrl,
                             isNumber: true,
+                            hintText: 'Adds to Lease Liability & ROU',
                           ),
-                          _field(
-                            'Security Deposit Market Rate (%)',
-                            _depositRateCtrl,
-                            isNumber: true,
-                          ),
-                          _field(
-                            'Restoration Discount Rate (%)',
-                            _restorationRateCtrl,
-                            isNumber: true,
-                          ),
-                          _field(
-                            'Purchase Option Price (₹)',
-                            _purchaseOptionCtrl,
-                            isNumber: true,
-                          ),
-                          _field(
-                            'Asset Useful Life (Months)',
-                            _usefulLifeCtrl,
-                            isNumber: true,
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _field(
+                                'Purchase / Buyout Option Price (₹)',
+                                _purchaseOptionCtrl,
+                                isNumber: true,
+                                onChanged: (_) => setState(() {}),
+                              ),
+                              if (parseInrOrZero(_purchaseOptionCtrl.text) > 0)
+                                CheckboxListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  dense: true,
+                                  controlAffinity: ListTileControlAffinity.leading,
+                                  value: _purchaseOptionCertain,
+                                  onChanged: (v) => setState(
+                                    () => _purchaseOptionCertain = v == true,
+                                  ),
+                                  title: const Text(
+                                    'Reasonably certain to exercise buyout',
+                                    style: TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                            ],
                           ),
                           _field(
                             'Residual Value Guarantee (₹)',
                             _rvgCtrl,
                             isNumber: true,
                           ),
-                          _field(
-                            'Recoverable GST for JEs (%)',
-                            _recoverableGstCtrl,
-                            isNumber: true,
-                          ),
-                          _field(
-                            'TDS u/s 194-I for JEs (%)',
-                            _tds194ICtrl,
-                            isNumber: true,
-                          ),
+                          if (_purchaseOptionCertain || _ownershipTransfers)
+                            _field(
+                              'Asset Useful Life (Months)',
+                              _usefulLifeCtrl,
+                              isNumber: true,
+                              hintText: 'ROU depreciates over useful life',
+                            ),
                         ],
                       ),
                       const SizedBox(height: 12),
                       Wrap(
-                        spacing: 16,
+                        spacing: 12,
                         runSpacing: 8,
                         children: [
-                          FilterChip(
-                            label: const Text('Extension Reasonably Certain'),
-                            selected: _extensionCertain,
-                            onSelected: (v) =>
-                                setState(() => _extensionCertain = v),
-                          ),
-                          FilterChip(
-                            label: const Text(
-                              'Purchase Option Reasonably Certain',
-                            ),
-                            selected: _purchaseOptionCertain,
-                            onSelected: (v) =>
-                                setState(() => _purchaseOptionCertain = v),
-                          ),
                           FilterChip(
                             label: const Text('Ownership Transfers at End'),
                             selected: _ownershipTransfers,
                             onSelected: (v) =>
                                 setState(() => _ownershipTransfers = v),
                           ),
-                          FilterChip(
-                            label: const Text(
-                              'Combine Non-Lease Components (Para 15)',
-                            ),
-                            selected: _combineNonLease,
-                            onSelected: (v) =>
-                                setState(() => _combineNonLease = v),
+                          Builder(
+                            builder: (_) {
+                              final currentTerm =
+                                  int.tryParse(_termCtrl.text.trim()) ?? 0;
+                              final eligible =
+                                  currentTerm == 0 || currentTerm <= 12;
+                              return Tooltip(
+                                message: eligible
+                                    ? 'Recognise straight-line rent expense instead of ROU & Liability'
+                                    : 'Only eligible when tenure is ≤ 12 months (current: $currentTerm months)',
+                                child: FilterChip(
+                                  label: Text(
+                                    eligible
+                                        ? 'Short-Term Exemption (≤ 12m)'
+                                        : 'Short-Term Exemption (N/A: >12m)',
+                                  ),
+                                  selected: eligible && _applyShortTermExemption,
+                                  onSelected: eligible
+                                      ? (v) => setState(
+                                          () => _applyShortTermExemption = v,
+                                        )
+                                      : null,
+                                ),
+                              );
+                            },
                           ),
                           FilterChip(
-                            label: const Text('Short-Term Exemption (≤ 12m)'),
-                            selected: _applyShortTermExemption,
-                            onSelected: (v) =>
-                                setState(() => _applyShortTermExemption = v),
-                          ),
-                          FilterChip(
-                            label: const Text('Low-Value Exemption (≤ \$5k)'),
+                            label: const Text('Low-Value Asset (≤ ₹4.2L / \$5k)'),
                             selected: _applyLowValueExemption,
                             onSelected: (v) =>
                                 setState(() => _applyLowValueExemption = v),
                           ),
                         ],
+                      ),
+                      const SizedBox(height: 16),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF8FAFC),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xFFE2E8F0)),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'ERP Journal Entry Tax Defaults (used for Tally / SAP / Zoho CSV — does not alter PV or ROU)',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xFF475569),
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            ResponsiveGrid(
+                              desktopCols: 3,
+                              tabletCols: 2,
+                              mobileCols: 1,
+                              children: [
+                                _field(
+                                  'Recoverable GST (%)',
+                                  _recoverableGstCtrl,
+                                  isNumber: true,
+                                ),
+                                _field(
+                                  'TDS u/s 194-I (%)',
+                                  _tds194ICtrl,
+                                  isNumber: true,
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
                       const SizedBox(height: 12),
                     ],
@@ -1956,6 +2733,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                 DataColumn(label: Text('Lease Details')),
                 DataColumn(label: Text('Scope')),
                 DataColumn(label: Text('Vendor/Lessor')),
+                DataColumn(label: Text('Start → End')),
                 DataColumn(label: Text('Term')),
                 DataColumn(label: Text('Payment')),
                 DataColumn(label: Text('IBR')),
@@ -1965,6 +2743,16 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                 DataColumn(label: Text('Actions')),
               ],
               rows: contracts.map((c) {
+                final resolvedEnd = c.endDate ??
+                    (c.commencementDate != null && c.termMonths > 0
+                        ? computeInclusiveEndDate(
+                            c.commencementDate!,
+                            c.termMonths,
+                          )
+                        : null);
+                final dateRangeStr = c.commencementDate != null
+                    ? '${formatDateDdMmYyyy(c.commencementDate)} → ${formatDateDdMmYyyy(resolvedEnd)}'
+                    : '—';
                 return DataRow(
                   cells: [
                     DataCell(
@@ -1993,6 +2781,15 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                         c.vendor != null && c.vendor!.isNotEmpty
                             ? c.vendor!
                             : '—',
+                      ),
+                    ),
+                    DataCell(
+                      Text(
+                        dateRangeStr,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFF475569),
+                        ),
                       ),
                     ),
                     DataCell(Text('${c.termMonths} mo')),
@@ -2089,16 +2886,75 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                                       ),
                                     );
                                   }
-                                  _depositCtrl.text = c.securityDeposit
-                                      .toString();
-                                  _directCostsCtrl.text = c.initialDirectCosts
-                                      .toString();
-                                  _incentivesCtrl.text = c.leaseIncentives
-                                      .toString();
-                                  _restorationCtrl.text = c.restorationCosts
-                                      .toString();
-                                  _extensionCtrl.text = c.extensionMonths
-                                      .toString();
+                                  _depositCtrl.text = c.securityDeposit > 0
+                                      ? formatInr(c.securityDeposit)
+                                      : '';
+                                  _directCostsCtrl.text = c.initialDirectCosts > 0
+                                      ? formatInr(c.initialDirectCosts)
+                                      : '';
+                                  _incentivesCtrl.text = c.leaseIncentives > 0
+                                      ? formatInr(c.leaseIncentives)
+                                      : '';
+                                  _restorationCtrl.text = c.restorationCosts > 0
+                                      ? formatInr(c.restorationCosts)
+                                      : '';
+                                  _extensionCtrl.text = c.extensionMonths > 0
+                                      ? c.extensionMonths.toString()
+                                      : '';
+                                  _prepaidRentCtrl.text =
+                                      c.prepaidLeasePayments > 0
+                                          ? formatInr(c.prepaidLeasePayments)
+                                          : '';
+                                  _rentFreeCtrl.text = c.rentFreePeriods > 0
+                                      ? c.rentFreePeriods.toString()
+                                      : '';
+                                  _escalationRateCtrl.text =
+                                      c.escalationRate > 0
+                                          ? c.escalationRate.toString()
+                                          : '';
+                                  _escalationFreqCtrl.text =
+                                      c.escalationFrequencyMonths.toString();
+                                  _nonLeaseCamCtrl.text =
+                                      c.nonLeaseComponent > 0
+                                          ? formatInr(c.nonLeaseComponent)
+                                          : '';
+                                  _blockedGstCtrl.text =
+                                      c.nonRecoverableGstRate > 0
+                                          ? c.nonRecoverableGstRate.toString()
+                                          : '';
+                                  _recoverableGstCtrl.text =
+                                      c.recoverableGstRate.toString();
+                                  _tds194ICtrl.text = c.tdsRate194I.toString();
+                                  _depositRateCtrl.text =
+                                      c.securityDepositRate != null
+                                          ? c.securityDepositRate.toString()
+                                          : '';
+                                  _restorationRateCtrl.text =
+                                      c.restorationDiscountRate != null
+                                          ? c.restorationDiscountRate.toString()
+                                          : '';
+                                  _purchaseOptionCtrl.text =
+                                      c.purchaseOptionPrice > 0
+                                          ? formatInr(c.purchaseOptionPrice)
+                                          : '';
+                                  _usefulLifeCtrl.text =
+                                      c.usefulLifeMonths != null
+                                          ? c.usefulLifeMonths.toString()
+                                          : '';
+                                  _rvgCtrl.text = c.residualValueGuarantee > 0
+                                      ? formatInr(c.residualValueGuarantee)
+                                      : '';
+                                  _combineNonLease =
+                                      c.combineNonLeaseComponents;
+                                  _extensionCertain =
+                                      c.extensionReasonablyCertain;
+                                  _purchaseOptionCertain =
+                                      c.purchaseOptionReasonablyCertain;
+                                  _ownershipTransfers = c.ownershipTransfers;
+                                  _applyShortTermExemption =
+                                      c.applyShortTermExemption;
+                                  _applyLowValueExemption =
+                                      c.applyLowValueExemption;
                                   _selectedScope = c.scope;
                                   _selectedFrequency = c.paymentFrequency;
                                   _selectedPaymentTiming = c.paymentTiming;
@@ -2138,41 +2994,22 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                               onPressed: () => _showModifyDialog(c),
                             ),
                           IconButton(
+                            tooltip: 'Clone / Duplicate Lease',
+                            icon: const Icon(
+                              Icons.copy_all_outlined,
+                              color: Color(0xFF0EA5E9),
+                              size: 18,
+                            ),
+                            onPressed: () => _cloneContractToForm(c),
+                          ),
+                          IconButton(
                             tooltip: 'View Details & Actions',
                             icon: const Icon(
                               Icons.remove_red_eye,
                               color: Color(0xFF4F46E5),
                               size: 20,
                             ),
-                            onPressed: () {
-                              showDialog(
-                                context: context,
-                                builder: (dialogContext) => Dialog(
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(16),
-                                  ),
-                                  child: ConstrainedBox(
-                                    constraints: BoxConstraints(
-                                      maxWidth: (MediaQuery.sizeOf(dialogContext)
-                                                  .width *
-                                              0.94)
-                                          .clamp(320.0, 860.0),
-                                      maxHeight:
-                                          MediaQuery.sizeOf(dialogContext)
-                                                  .height *
-                                              0.9,
-                                    ),
-                                    child: SingleChildScrollView(
-                                      padding: const EdgeInsets.all(20),
-                                      child: _buildContractDetail(
-                                        c,
-                                        dialogContext: dialogContext,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              );
-                            },
+                            onPressed: () => _showContractDetailDialog(c),
                           ),
                           IconButton(
                             tooltip: 'Delete Contract',
@@ -2523,17 +3360,17 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    'Period ${m.effectivePeriod}: Liability ${m.previousLiability.toStringAsFixed(0)} → ${m.newLiability.toStringAsFixed(0)}',
+                                    'Period ${m.effectivePeriod} (${formatDateDdMmYyyy(m.effectiveDate)}): Liability ₹${formatInr(m.previousLiability, decimals: 0)} → ₹${formatInr(m.newLiability, decimals: 0)}',
                                     style: const TextStyle(
                                       fontWeight: FontWeight.w600,
                                       fontSize: 13,
                                     ),
                                   ),
                                   Text(
-                                    'IBR: ${m.previousIBR}% → ${m.newIBR}%  •  ROU Adj: ${m.rouAdjustment.toStringAsFixed(0)}',
+                                    'IBR: ${m.previousIBR}% → ${m.newIBR}%  •  ROU Adj: ₹${formatInr(m.rouAdjustment, decimals: 0)}${m.reason.isNotEmpty ? '  •  ${m.reason}' : ''}',
                                     style: const TextStyle(
                                       fontSize: 12,
-                                      color: Color(0xFF94A3B8),
+                                      color: Color(0xFF64748B),
                                     ),
                                   ),
                                 ],
@@ -3084,6 +3921,15 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                   icon: const Icon(Icons.beach_access_outlined, size: 16),
                   label: const Text('+ Add Rent-Free Holiday'),
                 ),
+                OutlinedButton.icon(
+                  onPressed: _showPasteSlabsDialog,
+                  icon: const Icon(Icons.paste, size: 16),
+                  label: const Text('Paste from Excel'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: const Color(0xFF0F766E),
+                    side: const BorderSide(color: Color(0xFF0F766E)),
+                  ),
+                ),
               ],
             ),
           ],
@@ -3148,7 +3994,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
           ),
           const SizedBox(height: 8),
           ResponsiveGrid(
-            desktopCols: 4,
+            desktopCols: 5,
             tabletCols: 2,
             mobileCols: 1,
             children: [
@@ -3157,6 +4003,13 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                 row.fromCtrl,
                 hintText: '01-04-2019',
                 onChanged: (d) => _onSlabFromChanged(i, d),
+              ),
+              _field(
+                'Months (Auto)',
+                row.monthsCtrl,
+                isNumber: true,
+                hintText: 'e.g. 31',
+                onChanged: (v) => _onSlabMonthsChanged(i, v),
               ),
               _dateField(
                 'To Date (DD-MM-YYYY)',
@@ -3170,7 +4023,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                 isNumber: true,
               ),
               _field(
-                'Remark / Note (Optional)',
+                'Remark / Note',
                 row.labelCtrl,
               ),
             ],
@@ -3238,6 +4091,8 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
     String label,
     TextEditingController ctrl, {
     bool isNumber = false,
+    String? hintText,
+    ValueChanged<String>? onChanged,
   }) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -3253,13 +4108,15 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
         const SizedBox(height: 6),
         TextFormField(
           controller: ctrl,
+          onChanged: onChanged,
           keyboardType: isNumber
               ? const TextInputType.numberWithOptions(decimal: true)
               : TextInputType.text,
           style: const TextStyle(color: Color(0xFF0F172A), fontSize: 13),
-          decoration: const InputDecoration(
+          decoration: InputDecoration(
+            hintText: hintText,
             isDense: true,
-            border: OutlineInputBorder(),
+            border: const OutlineInputBorder(),
           ),
         ),
       ],
@@ -3410,8 +4267,10 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
   }
 
   String _fmtAmt(double amt) {
-    if (amt >= 10000000) return '${(amt / 10000000).toStringAsFixed(2)} Cr';
-    if (amt >= 100000) return '${(amt / 100000).toStringAsFixed(2)} L';
-    return amt.toStringAsFixed(2);
+    final sign = amt < 0 ? '-' : '';
+    final a = amt.abs();
+    if (a >= 10000000) return '$sign${(a / 10000000).toStringAsFixed(2)} Cr';
+    if (a >= 100000) return '$sign${(a / 100000).toStringAsFixed(2)} L';
+    return '$sign${formatInr(a, decimals: 2)}';
   }
 }

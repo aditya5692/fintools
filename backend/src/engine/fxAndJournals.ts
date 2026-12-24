@@ -293,7 +293,16 @@ export function generatePeriodicJournals(params: {
         const payment = round2(row.payment.toNumber());
         const dep = round2(row.depreciationExpense.toNumber());
 
-        // 1. Lease Liability Interest & Payment (handling both positive and negative amortization in rent-free periods)
+        // 1. Lease Liability Interest & Payment
+        // Detect Ind AS 116.26 Period 1 Day-0 Advance payment (already settled via Bank in Initial Recognition JE):
+        // On Period 1 of a BEGINNING lease, liability accrues interest without deducting payment from liability.
+        const isAdvanceDay0Period =
+            idx === 0 &&
+            payment > 0 &&
+            Math.abs(
+                row.openingLiability.plus(row.interestExpense).minus(row.closingLiability).toNumber()
+            ) < 0.5;
+
         if (interest > 0) {
             lines.push({
                 account: coa.interestExpenseLease,
@@ -303,7 +312,18 @@ export function generatePeriodicJournals(params: {
             });
         }
 
-        if (payment > 0) {
+        if (isAdvanceDay0Period) {
+            // Day-0 advance rent was already credited to Bank in Day-1 Initial Recognition JE.
+            // Period 1 only accrues interest onto Lease Liability (no duplicate Bank payout).
+            if (interest > 0) {
+                lines.push({
+                    account: coa.leaseLiability,
+                    debit: 0,
+                    credit: interest,
+                    narration: `Period 1 interest accrual (Day-0 advance payment already settled on commencement) — Period ${row.period}`,
+                });
+            }
+        } else if (payment > 0) {
             const gstAmt = round2(payment * gstRate);
             const tdsAmt = round2(payment * tdsRate);
             const netBankPay = round2(payment + gstAmt - tdsAmt);

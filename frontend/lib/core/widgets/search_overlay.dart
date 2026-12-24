@@ -136,10 +136,9 @@ class _SearchOverlayState extends ConsumerState<SearchOverlay> {
                           ),
                           onTap: () {
                             Navigator.of(context).pop();
-                            // We are going to the contracts page.
-                            // We could ideally pass the lease ID to view it, but the contracts page
-                            // would need a way to grab it. For now we navigate to /contracts.
-                            context.go('/contracts');
+                            context.go(
+                              '/contracts?leaseId=${Uri.encodeComponent(lease.id)}',
+                            );
                           },
                         );
                       },

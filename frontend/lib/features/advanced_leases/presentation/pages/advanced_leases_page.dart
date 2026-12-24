@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import '../../../../core/storage/web_storage.dart';
+import '../../../../core/utils/formatters.dart';
 import '../../../../core/providers/notifications_provider.dart';
 import '../../../audit/data/audit_service.dart';
 import '../../../../core/widgets/responsive_widgets.dart';
@@ -28,7 +29,7 @@ class _AdvancedLeasesPageState extends ConsumerState<AdvancedLeasesPage> {
   final _subHeadRouCtrl = TextEditingController(text: '2000000');
   final _subHeadRemTermCtrl = TextEditingController(text: '36');
   final _subHeadIbrCtrl = TextEditingController(text: '9.0');
-  final _subStartCtrl = TextEditingController(text: '2025-04-01');
+  final _subStartCtrl = TextEditingController(text: '01-04-2025');
   final _subTermCtrl = TextEditingController(text: '36');
   final _subRentCtrl = TextEditingController(text: '70000');
   final _subAreaPctCtrl = TextEditingController(text: '100');
@@ -44,7 +45,7 @@ class _AdvancedLeasesPageState extends ConsumerState<AdvancedLeasesPage> {
   final _slbAnnualRentCtrl = TextEditingController(text: '120000');
   final _slbYearsCtrl = TextEditingController(text: '5');
   final _slbIbrCtrl = TextEditingController(text: '5.0');
-  final _slbDateCtrl = TextEditingController(text: '2025-04-01');
+  final _slbDateCtrl = TextEditingController(text: '01-04-2025');
   Map<String, dynamic>? _slbResult;
   bool _slbLoading = false;
 
@@ -56,7 +57,7 @@ class _AdvancedLeasesPageState extends ConsumerState<AdvancedLeasesPage> {
   final _lesRentCtrl = TextEditingController(text: '25000');
   final _lesRateCtrl = TextEditingController(text: '9.0');
   final _lesRvCtrl = TextEditingController(text: '0');
-  final _lesDateCtrl = TextEditingController(text: '2025-04-01');
+  final _lesDateCtrl = TextEditingController(text: '01-04-2025');
   bool _lesTransfer = false;
   bool _lesBargain = false;
   bool _lesSpecialized = false;
@@ -162,7 +163,9 @@ class _AdvancedLeasesPageState extends ConsumerState<AdvancedLeasesPage> {
         'headLeaseRemainingTermMonths':
             int.tryParse(_subHeadRemTermCtrl.text) ?? 36,
         'headLeaseIbr': double.tryParse(_subHeadIbrCtrl.text) ?? 9.0,
-        'subleaseStartDate': _subStartCtrl.text.trim(),
+        'subleaseStartDate': normalizeToIsoDateOrEmpty(_subStartCtrl.text.trim()).isNotEmpty
+            ? normalizeToIsoDateOrEmpty(_subStartCtrl.text.trim())
+            : _subStartCtrl.text.trim(),
         'subleaseTermMonths': term,
         'subleaseCashFlows': List<double>.filled(term, rent),
         'subleaseAreaProportion':
@@ -192,7 +195,9 @@ class _AdvancedLeasesPageState extends ConsumerState<AdvancedLeasesPage> {
         'leasebackCashFlows': List<double>.filled(years, rent),
         'hasVariableLeasePayments': _slbHasVariable,
         'sellerLesseeIbr': double.tryParse(_slbIbrCtrl.text) ?? 5.0,
-        'commencementDate': _slbDateCtrl.text.trim(),
+        'commencementDate': normalizeToIsoDateOrEmpty(_slbDateCtrl.text.trim()).isNotEmpty
+            ? normalizeToIsoDateOrEmpty(_slbDateCtrl.text.trim())
+            : _slbDateCtrl.text.trim(),
         'periodsPerYear': 1,
       });
       if (mounted) setState(() => _slbResult = data);
@@ -216,7 +221,9 @@ class _AdvancedLeasesPageState extends ConsumerState<AdvancedLeasesPage> {
         'leaseReceipts': List<double>.filled(term, rent),
         'unguaranteedResidualValue': double.tryParse(_lesRvCtrl.text) ?? 0,
         'interestRateImplicitInLease': double.tryParse(_lesRateCtrl.text) ?? 9.0,
-        'commencementDate': _lesDateCtrl.text.trim(),
+        'commencementDate': normalizeToIsoDateOrEmpty(_lesDateCtrl.text.trim()).isNotEmpty
+            ? normalizeToIsoDateOrEmpty(_lesDateCtrl.text.trim())
+            : _lesDateCtrl.text.trim(),
         'ownershipTransfersAtEnd': _lesTransfer,
         'hasBargainPurchaseOption': _lesBargain,
         'isSpecializedAsset': _lesSpecialized,
