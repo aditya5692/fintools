@@ -340,10 +340,10 @@ class LeaseContractModel {
     'discountRate': discountRate,
     'initialLiability': initialLiability,
     'initialROU': initialROU,
-    'commencementDate': commencementDate?.toIso8601String(),
-    if (endDate != null) 'endDate': endDate!.toIso8601String(),
+    'commencementDate': commencementDate?.toIso8601String().split('T')[0],
+    if (endDate != null) 'endDate': endDate!.toIso8601String().split('T')[0],
     if (possessionDate != null)
-      'possessionDate': possessionDate!.toIso8601String(),
+      'possessionDate': possessionDate!.toIso8601String().split('T')[0],
     if (rentSlabs.isNotEmpty)
       'rentSlabs': rentSlabs.map((s) => s.toJson()).toList(),
     if (advanceAdjustedPeriods > 0)
@@ -362,13 +362,12 @@ class LeaseContractModel {
     'restorationCosts': restorationCosts,
     if (restorationDiscountRate != null)
       'restorationDiscountRate': restorationDiscountRate,
-    if (endDate != null) 'endDate': endDate!.toIso8601String().split('T')[0],
-    if (possessionDate != null)
-      'possessionDate': possessionDate!.toIso8601String().split('T')[0],
-    if (rentSlabs.isNotEmpty)
-      'rentSlabs': rentSlabs.map((s) => s.toJson()).toList(),
     if (modificationHistory.isNotEmpty)
       'modificationHistory': modificationHistory.map((m) => m.toJson()).toList(),
+    if (terminationDate != null)
+      'terminationDate': terminationDate!.toIso8601String().split('T')[0],
+    if (terminationReason != null) 'terminationReason': terminationReason,
+    if (terminationGainLoss != null) 'terminationGainLoss': terminationGainLoss,
     'isExempt': isExempt,
     'exemptionType': exemptionType,
     'schedule': schedule,

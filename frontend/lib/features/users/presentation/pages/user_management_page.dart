@@ -27,7 +27,7 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 2, vsync: this);
+    _tabController = TabController(length: 3, vsync: this);
   }
 
   @override
@@ -88,68 +88,53 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
         : '$seatsUsed / $seatLimit';
 
     return Padding(
-      padding: const EdgeInsets.all(32.0),
+      padding: const EdgeInsets.fromLTRB(24, 18, 24, 20),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // ─── Header ─────────────────────────────
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          // ─── Compact Header ─────────────────────────────
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 12,
+            runSpacing: 10,
             children: [
               const Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    'User Management',
+                    'User Management & Access Controls',
                     style: TextStyle(
-                      fontSize: 28,
+                      fontSize: 22,
                       fontWeight: FontWeight.bold,
                       color: Color(0xFF0F172A),
                     ),
                   ),
-                  SizedBox(height: 4),
+                  SizedBox(height: 2),
                   Text(
-                    'Manage your team, roles, permissions, and access controls.',
-                    style: TextStyle(color: Color(0xFF64748B), fontSize: 15),
+                    'Manage team seats, ICFR Maker-Checker roles, granular permissions, and workspace governance.',
+                    style: TextStyle(color: Color(0xFF64748B), fontSize: 13.5),
                   ),
                 ],
               ),
-              if (subData != null)
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    if (isAtLimit)
-                      Container(
-                        margin: const EdgeInsets.only(bottom: 8),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFFEF2F2),
-                          borderRadius: BorderRadius.circular(6),
-                          border: Border.all(color: const Color(0xFFFCA5A5)),
-                        ),
-                        child: const Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.lock,
-                              size: 12,
-                              color: Color(0xFFEF4444),
-                            ),
-                            SizedBox(width: 4),
-                            Text(
-                              'Seat limit reached',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.bold,
-                                color: Color(0xFFEF4444),
-                              ),
-                            ),
-                          ],
-                        ),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: allUsers.isEmpty
+                        ? null
+                        : () => _exportUsersCsv(allUsers),
+                    icon: const Icon(Icons.download, size: 16),
+                    label: const Text('Export Roster'),
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 12,
                       ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  if (subData != null)
                     ElevatedButton.icon(
                       onPressed: isAtLimit
                           ? () => context.go('/subscription')
@@ -162,11 +147,11 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
                             ? const Color(0xFFEF4444)
                             : Colors.white,
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 16,
+                          horizontal: 16,
+                          vertical: 12,
                         ),
                         shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
+                          borderRadius: BorderRadius.circular(8),
                           side: isAtLimit
                               ? const BorderSide(color: Color(0xFFFCA5A5))
                               : BorderSide.none,
@@ -174,19 +159,19 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
                       ),
                       icon: Icon(
                         isAtLimit ? Icons.upgrade : Icons.person_add,
-                        size: 18,
+                        size: 16,
                       ),
                       label: Text(
-                        isAtLimit ? 'Upgrade Plan' : 'Add Team Member',
+                        isAtLimit ? 'Upgrade Plan (Limit)' : 'Add Team Member',
                       ),
                     ),
-                  ],
-                ),
+                ],
+              ),
             ],
           ),
-          const SizedBox(height: 24),
+          const SizedBox(height: 14),
 
-          // ─── Stat Cards ─────────────────────────
+          // ─── Compact Stat Cards ─────────────────────────
           Row(
             children: [
               _statCard(
@@ -195,21 +180,21 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
                 Icons.group,
                 isAtLimit ? const Color(0xFFEF4444) : const Color(0xFF4F46E5),
               ),
-              const SizedBox(width: 16),
+              const SizedBox(width: 12),
               _statCard(
                 'Active',
                 '$activeCount',
                 Icons.check_circle,
                 const Color(0xFF10B981),
               ),
-              const SizedBox(width: 16),
+              const SizedBox(width: 12),
               _statCard(
                 'Invited',
                 '$invitedCount',
                 Icons.mail_outline,
                 const Color(0xFFF59E0B),
               ),
-              const SizedBox(width: 16),
+              const SizedBox(width: 12),
               _statCard(
                 'Suspended',
                 '$suspendedCount',
@@ -218,7 +203,7 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
               ),
             ],
           ),
-          const SizedBox(height: 24),
+          const SizedBox(height: 14),
 
           // ─── Tab Bar ────────────────────────────
           Container(
@@ -245,7 +230,7 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
               unselectedLabelColor: const Color(0xFF64748B),
               labelStyle: const TextStyle(
                 fontWeight: FontWeight.w600,
-                fontSize: 14,
+                fontSize: 13.5,
               ),
               dividerHeight: 0,
               tabs: const [
@@ -254,7 +239,7 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Icon(Icons.people, size: 16),
-                      SizedBox(width: 8),
+                      SizedBox(width: 6),
                       Text('Team Members'),
                     ],
                   ),
@@ -263,8 +248,18 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      Icon(Icons.admin_panel_settings_outlined, size: 16),
+                      SizedBox(width: 6),
+                      Text('Roles & Controls (ICFR)'),
+                    ],
+                  ),
+                ),
+                Tab(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
                       Icon(Icons.history, size: 16),
-                      SizedBox(width: 8),
+                      SizedBox(width: 6),
                       Text('Activity Log'),
                     ],
                   ),
@@ -272,7 +267,7 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
               ],
             ),
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: 12),
 
           // ─── Tab Content ────────────────────────
           Expanded(
@@ -280,6 +275,7 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
               controller: _tabController,
               children: [
                 _buildUsersTab(state, allUsers.length),
+                _buildRolesAndControlsTab(),
                 _buildActivityLogTab(),
               ],
             ),
@@ -332,145 +328,241 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
                         const LinearProgressIndicator(color: Color(0xFF4F46E5)),
                       Expanded(
                         child: SingleChildScrollView(
-                          child: DataTable(
-                            headingRowColor: WidgetStateProperty.all(
-                              const Color(0xFFF8FAFC),
-                            ),
-                            headingTextStyle: const TextStyle(
-                              fontWeight: FontWeight.w600,
-                              color: Color(0xFF475569),
-                              fontSize: 12,
-                            ),
-                            dataTextStyle: const TextStyle(
-                              color: Color(0xFF334155),
-                              fontSize: 13,
-                            ),
-                            columns: [
-                              DataColumn(
-                                label: Checkbox(
-                                  value:
-                                      state.selectedUserIds.length ==
-                                          filteredUsers.length &&
-                                      filteredUsers.isNotEmpty,
-                                  tristate: true,
-                                  onChanged: (_) {
-                                    if (state.selectedUserIds.length ==
-                                        filteredUsers.length) {
-                                      ref
-                                          .read(userManagementProvider.notifier)
-                                          .deselectAll();
-                                    } else {
-                                      ref
-                                          .read(userManagementProvider.notifier)
-                                          .selectAll(filteredUsers);
-                                    }
-                                  },
-                                  activeColor: const Color(0xFF4F46E5),
-                                ),
+                          child: SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: DataTable(
+                              headingRowColor: WidgetStateProperty.all(
+                                const Color(0xFFF8FAFC),
                               ),
-                              const DataColumn(label: Text('User')),
-                              const DataColumn(label: Text('Role')),
-                              const DataColumn(label: Text('Status')),
-                              const DataColumn(label: Text('Department')),
-                              const DataColumn(label: Text('Last Active')),
-                              const DataColumn(label: Text('')),
-                            ],
-                            rows: filteredUsers.map((user) {
-                              return DataRow(
-                                selected: state.selectedUserIds.contains(
-                                  user.uid,
+                              headingTextStyle: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xFF475569),
+                                fontSize: 12,
+                              ),
+                              dataTextStyle: const TextStyle(
+                                color: Color(0xFF334155),
+                                fontSize: 13,
+                              ),
+                              columns: [
+                                DataColumn(
+                                  label: Checkbox(
+                                    value:
+                                        state.selectedUserIds.length ==
+                                            filteredUsers.length &&
+                                        filteredUsers.isNotEmpty,
+                                    tristate: true,
+                                    onChanged: (_) {
+                                      if (state.selectedUserIds.length ==
+                                          filteredUsers.length) {
+                                        ref
+                                            .read(userManagementProvider.notifier)
+                                            .deselectAll();
+                                      } else {
+                                        ref
+                                            .read(userManagementProvider.notifier)
+                                            .selectAll(filteredUsers);
+                                      }
+                                    },
+                                    activeColor: const Color(0xFF4F46E5),
+                                  ),
                                 ),
-                                cells: [
-                                  DataCell(
-                                    Checkbox(
-                                      value: state.selectedUserIds.contains(
-                                        user.uid,
-                                      ),
-                                      onChanged: (_) => ref
-                                          .read(userManagementProvider.notifier)
-                                          .toggleSelection(user.uid),
-                                      activeColor: const Color(0xFF4F46E5),
-                                    ),
+                                const DataColumn(label: Text('User')),
+                                const DataColumn(label: Text('Role')),
+                                const DataColumn(label: Text('Permissions')),
+                                const DataColumn(label: Text('Status')),
+                                const DataColumn(label: Text('Department')),
+                                const DataColumn(label: Text('Last Active')),
+                                const DataColumn(label: Text('Controls')),
+                              ],
+                              rows: filteredUsers.map((user) {
+                                final enabledPerms = user.effectivePermissions
+                                    .values
+                                    .where((v) => v)
+                                    .length;
+                                final totalPerms = PermissionKeys.all.length;
+                                return DataRow(
+                                  selected: state.selectedUserIds.contains(
+                                    user.uid,
                                   ),
-                                  DataCell(
-                                    Row(
-                                      children: [
-                                        _avatar(user),
-                                        const SizedBox(width: 12),
-                                        Column(
-                                          mainAxisAlignment:
-                                              MainAxisAlignment.center,
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              user.name,
-                                              style: const TextStyle(
-                                                fontWeight: FontWeight.w600,
-                                                fontSize: 14,
-                                              ),
-                                            ),
-                                            Text(
-                                              user.email,
-                                              style: const TextStyle(
-                                                color: Color(0xFF94A3B8),
-                                                fontSize: 12,
-                                              ),
-                                            ),
-                                          ],
+                                  cells: [
+                                    DataCell(
+                                      Checkbox(
+                                        value: state.selectedUserIds.contains(
+                                          user.uid,
                                         ),
-                                      ],
-                                    ),
-                                  ),
-                                  DataCell(
-                                    _buildRoleBadge(user.role.displayName),
-                                  ),
-                                  DataCell(_buildStatusBadge(user.status)),
-                                  DataCell(
-                                    Text(
-                                      user.department ?? '—',
-                                      style: const TextStyle(fontSize: 13),
-                                    ),
-                                  ),
-                                  DataCell(
-                                    Text(
-                                      user.lastActiveRelative,
-                                      style: const TextStyle(
-                                        color: Color(0xFF94A3B8),
-                                        fontSize: 12,
+                                        onChanged: (_) => ref
+                                            .read(userManagementProvider.notifier)
+                                            .toggleSelection(user.uid),
+                                        activeColor: const Color(0xFF4F46E5),
                                       ),
                                     ),
-                                  ),
-                                  DataCell(
-                                    Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        IconButton(
-                                          icon: const Icon(
-                                            Icons.edit_outlined,
-                                            color: Color(0xFF64748B),
-                                            size: 18,
+                                    DataCell(
+                                      Row(
+                                        children: [
+                                          _avatar(user),
+                                          const SizedBox(width: 10),
+                                          Column(
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.center,
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            children: [
+                                              Text(
+                                                user.name,
+                                                style: const TextStyle(
+                                                  fontWeight: FontWeight.w600,
+                                                  fontSize: 13.5,
+                                                ),
+                                              ),
+                                              Text(
+                                                user.email,
+                                                style: const TextStyle(
+                                                  color: Color(0xFF94A3B8),
+                                                  fontSize: 11.5,
+                                                ),
+                                              ),
+                                            ],
                                           ),
-                                          onPressed: () => _openSidePanel(user),
-                                          tooltip: 'Edit User',
+                                        ],
+                                      ),
+                                    ),
+                                    DataCell(
+                                      _buildRoleBadge(user.role),
+                                    ),
+                                    DataCell(
+                                      Tooltip(
+                                        message: PermissionKeys.all
+                                            .where((p) => user.hasPermission(p.key))
+                                            .map((p) => '✓ ${p.label}')
+                                            .join('\n'),
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                            vertical: 3,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFFF1F5F9),
+                                            borderRadius: BorderRadius.circular(6),
+                                          ),
+                                          child: Text(
+                                            '$enabledPerms / $totalPerms',
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w600,
+                                              color: Color(0xFF334155),
+                                            ),
+                                          ),
                                         ),
-                                        if (user.role != Role.superAdmin)
+                                      ),
+                                    ),
+                                    DataCell(_buildStatusBadge(user.status)),
+                                    DataCell(
+                                      Text(
+                                        user.department ?? '—',
+                                        style: const TextStyle(fontSize: 13),
+                                      ),
+                                    ),
+                                    DataCell(
+                                      Text(
+                                        user.lastActiveRelative,
+                                        style: const TextStyle(
+                                          color: Color(0xFF94A3B8),
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                    ),
+                                    DataCell(
+                                      Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (user.status == 'Invited')
+                                            IconButton(
+                                              icon: const Icon(
+                                                Icons.send_outlined,
+                                                color: Color(0xFF4F46E5),
+                                                size: 17,
+                                              ),
+                                              onPressed: () {
+                                                ref
+                                                    .read(
+                                                      userManagementProvider
+                                                          .notifier,
+                                                    )
+                                                    .resendInvite(user);
+                                                ScaffoldMessenger.of(context)
+                                                    .showSnackBar(
+                                                  SnackBar(
+                                                    content: Text(
+                                                      'Invitation resent to ${user.email}',
+                                                    ),
+                                                    backgroundColor:
+                                                        const Color(0xFF10B981),
+                                                  ),
+                                                );
+                                              },
+                                              tooltip: 'Resend Invitation',
+                                            ),
+                                          IconButton(
+                                            icon: Icon(
+                                              user.status == 'Active'
+                                                  ? Icons.pause_circle_outline
+                                                  : Icons.play_circle_outline,
+                                              color: user.status == 'Active'
+                                                  ? const Color(0xFFD97706)
+                                                  : const Color(0xFF10B981),
+                                              size: 18,
+                                            ),
+                                            onPressed: () async {
+                                              final err = await ref
+                                                  .read(
+                                                    userManagementProvider
+                                                        .notifier,
+                                                  )
+                                                  .toggleUserStatus(user);
+                                              if (err != null && mounted) {
+                                                ScaffoldMessenger.of(context)
+                                                    .showSnackBar(
+                                                  SnackBar(
+                                                    content: Text(err),
+                                                    backgroundColor:
+                                                        const Color(0xFFEF4444),
+                                                  ),
+                                                );
+                                              }
+                                            },
+                                            tooltip: user.status == 'Active'
+                                                ? 'Suspend User'
+                                                : 'Activate User',
+                                          ),
                                           IconButton(
                                             icon: const Icon(
-                                              Icons.delete_outline,
-                                              color: Color(0xFFEF4444),
+                                              Icons.edit_outlined,
+                                              color: Color(0xFF64748B),
                                               size: 18,
                                             ),
                                             onPressed: () =>
-                                                _confirmDelete(user),
-                                            tooltip: 'Remove User',
+                                                _openSidePanel(user),
+                                            tooltip:
+                                                'Edit Role & Permissions',
                                           ),
-                                      ],
+                                          if (user.role != Role.superAdmin)
+                                            IconButton(
+                                              icon: const Icon(
+                                                Icons.delete_outline,
+                                                color: Color(0xFFEF4444),
+                                                size: 18,
+                                              ),
+                                              onPressed: () =>
+                                                  _confirmDelete(user),
+                                              tooltip: 'Remove User',
+                                            ),
+                                        ],
+                                      ),
                                     ),
-                                  ),
-                                ],
-                              );
-                            }).toList(),
+                                  ],
+                                );
+                              }).toList(),
+                            ),
                           ),
                         ),
                       ),
@@ -514,7 +606,13 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
         _filterDropdown(
           'Role',
           state.roleFilter,
-          ['All', 'Admin', 'Editor', 'Viewer'],
+          [
+            'All',
+            Role.userAdmin.displayName,
+            Role.reviewer.displayName,
+            Role.editor.displayName,
+            Role.userTenant.displayName,
+          ],
           (v) => ref.read(userManagementProvider.notifier).setRoleFilter(v),
         ),
         const SizedBox(width: 8),
@@ -563,8 +661,32 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
             () => _showBulkRoleDialog(),
           ),
           const SizedBox(width: 8),
-          _bulkBtn('Suspend', Icons.pause_circle_outline, () {
-            ref.read(userManagementProvider.notifier).bulkSuspend();
+          _bulkBtn('Activate', Icons.play_circle_outline, () async {
+            final err = await ref
+                .read(userManagementProvider.notifier)
+                .bulkActivate();
+            if (err != null && mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(err),
+                  backgroundColor: const Color(0xFFEF4444),
+                ),
+              );
+            }
+          }),
+          const SizedBox(width: 8),
+          _bulkBtn('Suspend', Icons.pause_circle_outline, () async {
+            final err = await ref
+                .read(userManagementProvider.notifier)
+                .bulkSuspend();
+            if (err != null && mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(err),
+                  backgroundColor: const Color(0xFFEF4444),
+                ),
+              );
+            }
           }),
           const SizedBox(width: 8),
           _bulkBtn(
@@ -584,6 +706,267 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
           ),
         ],
       ),
+    );
+  }
+
+  void _exportUsersCsv(List<AuthUserProfile> users) {
+    final buf = StringBuffer(
+      'Name,Email,Role,Status,Department,Create/Edit Leases,Approve Amendments,Terminate Leases,Lock Periods,Export Disclosures,Manage Users\n',
+    );
+    String q(String s) => '"${s.replaceAll('"', '""')}"';
+    for (final u in users) {
+      final p = u.effectivePermissions;
+      buf.writeln(
+        '${q(u.name)},${q(u.email)},${q(u.role.displayName)},${q(u.status)},${q(u.department ?? '')},'
+        '${p[PermissionKeys.createEditLeases] == true ? 'Yes' : 'No'},'
+        '${p[PermissionKeys.approveAmendments] == true ? 'Yes' : 'No'},'
+        '${p[PermissionKeys.terminateLeases] == true ? 'Yes' : 'No'},'
+        '${p[PermissionKeys.lockPeriods] == true ? 'Yes' : 'No'},'
+        '${p[PermissionKeys.exportDisclosures] == true ? 'Yes' : 'No'},'
+        '${p[PermissionKeys.manageUsers] == true ? 'Yes' : 'No'}',
+      );
+    }
+    final today = DateTime.now().toIso8601String().split('T').first;
+    triggerBrowserDownload(
+      Uint8List.fromList(utf8.encode(buf.toString())),
+      'Fintools_Users_Access_Roster_$today.csv',
+      'text/csv',
+    );
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Exported ${users.length} user(s) & permissions to CSV'),
+        backgroundColor: const Color(0xFF10B981),
+      ),
+    );
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // ROLES & ACCESS CONTROLS TAB (ICFR MAKER-CHECKER)
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  Widget _buildRolesAndControlsTab() {
+    final controls = ref.watch(workspaceSecurityControlsProvider);
+    final notifier = ref.read(workspaceSecurityControlsProvider.notifier);
+    const workspaceRoles = [
+      Role.userAdmin,
+      Role.reviewer,
+      Role.editor,
+      Role.userTenant,
+    ];
+
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // 1. Workspace Governance & Security Controls
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(18),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(
+                      Icons.verified_user_outlined,
+                      size: 18,
+                      color: Color(0xFF4F46E5),
+                    ),
+                    SizedBox(width: 8),
+                    Text(
+                      'Workspace Governance & ICFR Access Controls',
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Configure Segregation of Duties (Maker-Checker), period-lock safeguards, and external auditor restrictions. Changes are logged in the ICFR Audit Trail.',
+                  style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+                ),
+                const SizedBox(height: 12),
+                _controlSwitchTile(
+                  title: 'Require Maker-Checker Approval for Leases & Amendments',
+                  subtitle:
+                      'Draft contracts, Day-2 modifications, and early terminations prepared by Lease Preparers require Approver / Admin sign-off.',
+                  value: controls.requireMakerCheckerApproval,
+                  onChanged: (v) => notifier.update(
+                    controls.copyWith(requireMakerCheckerApproval: v),
+                    'Maker-Checker Approval ${v ? 'enabled' : 'disabled'}',
+                  ),
+                ),
+                const Divider(height: 1),
+                _controlSwitchTile(
+                  title: 'Prevent Self-Approval (Segregation of Duties)',
+                  subtitle:
+                      'A user who creates or amends a lease cannot approve their own entry (enforced for statutory audit compliance).',
+                  value: controls.preventSelfApproval,
+                  onChanged: (v) => notifier.update(
+                    controls.copyWith(preventSelfApproval: v),
+                    'Self-Approval Prevention ${v ? 'enabled' : 'disabled'}',
+                  ),
+                ),
+                const Divider(height: 1),
+                _controlSwitchTile(
+                  title: 'Enforce ICFR Reporting Period Close Locks',
+                  subtitle:
+                      'Block retroactive amendments or terminations on or before the locked reporting period cutoff date.',
+                  value: controls.enforcePeriodCloseLock,
+                  onChanged: (v) => notifier.update(
+                    controls.copyWith(enforcePeriodCloseLock: v),
+                    'ICFR Period Close Lock Guard ${v ? 'enabled' : 'disabled'}',
+                  ),
+                ),
+                const Divider(height: 1),
+                _controlSwitchTile(
+                  title: 'Enforce Strict Read-Only Mode for External Auditors',
+                  subtitle:
+                      'Auditor / Viewer seats can view all schedules, statutory disclosures, audit trails & Excel packs without mutating data.',
+                  value: controls.enforceAuditorReadOnly,
+                  onChanged: (v) => notifier.update(
+                    controls.copyWith(enforceAuditorReadOnly: v),
+                    'External Auditor Read-Only Lock ${v ? 'enabled' : 'disabled'}',
+                  ),
+                ),
+                const Divider(height: 1),
+                _controlSwitchTile(
+                  title: 'Log Every Excel Export & Disclosure Download',
+                  subtitle:
+                      'Capture user identity, reporting date, and timestamp in the Activity Log whenever Excel working papers are exported.',
+                  value: controls.logAllExcelExports,
+                  onChanged: (v) => notifier.update(
+                    controls.copyWith(logAllExcelExports: v),
+                    'Excel Export Audit Logging ${v ? 'enabled' : 'disabled'}',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          // 2. Role Permissions Matrix (ICFR)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(18),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Role-Based Access Control (RBAC) Matrix',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Default permissions per role (individual users can also have granular overrides in the Edit Member panel).',
+                  style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+                ),
+                const SizedBox(height: 12),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: DataTable(
+                    headingRowColor: WidgetStateProperty.all(
+                      const Color(0xFFF8FAFC),
+                    ),
+                    columns: [
+                      const DataColumn(label: Text('Capability / Control')),
+                      ...workspaceRoles.map(
+                        (r) => DataColumn(label: _buildRoleBadge(r)),
+                      ),
+                    ],
+                    rows: PermissionKeys.all.map((perm) {
+                      return DataRow(
+                        cells: [
+                          DataCell(
+                            Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  perm.label,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                Text(
+                                  perm.description,
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    color: Color(0xFF64748B),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          ...workspaceRoles.map((r) {
+                            final allowed =
+                                r.defaultPermissions[perm.key] == true;
+                            return DataCell(
+                              Center(
+                                child: Icon(
+                                  allowed ? Icons.check_circle : Icons.remove_circle_outline,
+                                  size: 18,
+                                  color: allowed
+                                      ? const Color(0xFF10B981)
+                                      : const Color(0xFFCBD5E1),
+                                ),
+                              ),
+                            );
+                          }),
+                        ],
+                      );
+                    }).toList(),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _controlSwitchTile({
+    required String title,
+    required String subtitle,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) {
+    return SwitchListTile(
+      contentPadding: const EdgeInsets.symmetric(vertical: 4),
+      activeTrackColor: const Color(0xFF4F46E5),
+      title: Text(
+        title,
+        style: const TextStyle(
+          fontSize: 13.5,
+          fontWeight: FontWeight.w600,
+          color: Color(0xFF0F172A),
+        ),
+      ),
+      subtitle: Text(
+        subtitle,
+        style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+      ),
+      value: value,
+      onChanged: onChanged,
     );
   }
 
@@ -889,11 +1272,19 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
             ),
           ),
           ElevatedButton(
-            onPressed: () {
+            onPressed: () async {
               Navigator.pop(ctx);
-              ref
+              final err = await ref
                   .read(userManagementProvider.notifier)
                   .removeUser(user.uid, userName: user.name);
+              if (err != null && mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(err),
+                    backgroundColor: const Color(0xFFEF4444),
+                  ),
+                );
+              }
             },
             style: ElevatedButton.styleFrom(
               backgroundColor: const Color(0xFFEF4444),
@@ -931,9 +1322,19 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
             ),
           ),
           ElevatedButton(
-            onPressed: () {
+            onPressed: () async {
               Navigator.pop(ctx);
-              ref.read(userManagementProvider.notifier).bulkRemove();
+              final err = await ref
+                  .read(userManagementProvider.notifier)
+                  .bulkRemove();
+              if (err != null && mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(err),
+                    backgroundColor: const Color(0xFFEF4444),
+                  ),
+                );
+              }
             },
             style: ElevatedButton.styleFrom(
               backgroundColor: const Color(0xFFEF4444),
@@ -971,14 +1372,22 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
                     border: OutlineInputBorder(),
                     labelText: 'New Role',
                   ),
-                  items: [
+                  items: const [
                     DropdownMenuItem(
                       value: Role.userAdmin,
-                      child: Text('Workspace Admin (Editor)'),
+                      child: Text('Workspace Admin (Full Access)'),
+                    ),
+                    DropdownMenuItem(
+                      value: Role.reviewer,
+                      child: Text('Approver / Reviewer (Maker-Checker)'),
+                    ),
+                    DropdownMenuItem(
+                      value: Role.editor,
+                      child: Text('Lease Preparer (Create & Edit)'),
                     ),
                     DropdownMenuItem(
                       value: Role.userTenant,
-                      child: Text('Workspace User (Viewer)'),
+                      child: Text('Auditor / Viewer (Read-Only)'),
                     ),
                   ],
                   onChanged: (v) =>
@@ -995,11 +1404,19 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
                 ),
               ),
               ElevatedButton(
-                onPressed: () {
+                onPressed: () async {
                   Navigator.pop(ctx);
-                  ref
+                  final err = await ref
                       .read(userManagementProvider.notifier)
                       .bulkUpdateRole(selectedRole);
+                  if (err != null && mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(err),
+                        backgroundColor: const Color(0xFFEF4444),
+                      ),
+                    );
+                  }
                 },
                 style: ElevatedButton.styleFrom(
                   backgroundColor: const Color(0xFF4F46E5),
@@ -1021,30 +1438,30 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
   Widget _statCard(String label, String value, IconData icon, Color color) {
     return Expanded(
       child: Container(
-        padding: const EdgeInsets.all(20),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
         decoration: BoxDecoration(
           color: Colors.white,
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(10),
           border: Border.all(color: const Color(0xFFE2E8F0)),
         ),
         child: Row(
           children: [
             Container(
-              padding: const EdgeInsets.all(10),
+              padding: const EdgeInsets.all(8),
               decoration: BoxDecoration(
                 color: color.withAlpha(26),
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(8),
               ),
-              child: Icon(icon, color: color, size: 20),
+              child: Icon(icon, color: color, size: 17),
             ),
-            const SizedBox(width: 16),
+            const SizedBox(width: 12),
             Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
                   value,
                   style: TextStyle(
-                    fontSize: 24,
+                    fontSize: 19,
                     fontWeight: FontWeight.bold,
                     color: color,
                   ),
@@ -1052,8 +1469,8 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
                 Text(
                   label,
                   style: const TextStyle(
-                    color: Color(0xFF94A3B8),
-                    fontSize: 12,
+                    color: Color(0xFF64748B),
+                    fontSize: 11.5,
                   ),
                 ),
               ],
@@ -1147,21 +1564,35 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
     );
   }
 
-  Widget _buildRoleBadge(String role) {
+  Widget _buildRoleBadge(Role role) {
     Color bg, text;
     IconData icon;
-    if (role.contains('Admin')) {
-      bg = const Color(0xFFF3E8FF);
-      text = const Color(0xFF9333EA);
-      icon = Icons.shield;
-    } else {
-      bg = const Color(0xFFF1F5F9);
-      text = const Color(0xFF475569);
-      icon = Icons.visibility;
+    switch (role) {
+      case Role.superAdmin:
+      case Role.userAdmin:
+        bg = const Color(0xFFF3E8FF);
+        text = const Color(0xFF7E22CE);
+        icon = Icons.shield_outlined;
+        break;
+      case Role.reviewer:
+        bg = const Color(0xFFFEF3C7);
+        text = const Color(0xFFB45309);
+        icon = Icons.verified_outlined;
+        break;
+      case Role.editor:
+        bg = const Color(0xFFDBEAFE);
+        text = const Color(0xFF1D4ED8);
+        icon = Icons.edit_note;
+        break;
+      case Role.userTenant:
+        bg = const Color(0xFFF1F5F9);
+        text = const Color(0xFF475569);
+        icon = Icons.visibility_outlined;
+        break;
     }
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(6),
@@ -1169,14 +1600,14 @@ class _UserManagementPageState extends ConsumerState<UserManagementPage>
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 12, color: text),
+          Icon(icon, size: 13, color: text),
           const SizedBox(width: 4),
           Text(
-            role,
+            role.displayName,
             style: TextStyle(
               color: text,
-              fontSize: 12,
-              fontWeight: FontWeight.bold,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
             ),
           ),
         ],
@@ -1277,9 +1708,21 @@ class _UserFormSidePanelState extends ConsumerState<_UserFormSidePanel> {
   final _formKey = GlobalKey<FormState>();
   final _nameController = TextEditingController();
   final _emailController = TextEditingController();
-  Role _selectedRole = Role.userTenant;
+  Role _selectedRole = Role.editor;
   String _selectedStatus = 'Active';
   String _selectedDepartment = 'Finance';
+  late Map<String, bool> _permissions;
+  String? _formError;
+
+  static const _departments = [
+    'Finance',
+    'Accounting',
+    'Statutory Audit',
+    'Internal Audit',
+    'Legal',
+    'Operations',
+    'IT',
+  ];
 
   @override
   void initState() {
@@ -1287,10 +1730,23 @@ class _UserFormSidePanelState extends ConsumerState<_UserFormSidePanel> {
     if (widget.user != null) {
       _nameController.text = widget.user!.name;
       _emailController.text = widget.user!.email;
-      _selectedRole = widget.user!.role;
+      _selectedRole = widget.user!.role == Role.superAdmin
+          ? Role.userAdmin
+          : widget.user!.role;
       _selectedStatus = widget.user!.status;
-      _selectedDepartment = widget.user!.department ?? 'Finance';
+      final dept = widget.user!.department ?? 'Finance';
+      _selectedDepartment = _departments.contains(dept) ? dept : 'Finance';
+      _permissions = Map<String, bool>.from(widget.user!.effectivePermissions);
+    } else {
+      _permissions = Map<String, bool>.from(_selectedRole.defaultPermissions);
     }
+  }
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    _emailController.dispose();
+    super.dispose();
   }
 
   @override
@@ -1393,6 +1849,26 @@ class _UserFormSidePanelState extends ConsumerState<_UserFormSidePanel> {
                     ),
                     const SizedBox(height: 20),
 
+                    if (_formError != null) ...[
+                      Container(
+                        width: double.infinity,
+                        margin: const EdgeInsets.only(bottom: 16),
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFEF2F2),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xFFFCA5A5)),
+                        ),
+                        child: Text(
+                          _formError!,
+                          style: const TextStyle(
+                            color: Color(0xFF991B1B),
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ],
                     // Role & Department
                     Row(
                       children: [
@@ -1404,32 +1880,45 @@ class _UserFormSidePanelState extends ConsumerState<_UserFormSidePanel> {
                               const SizedBox(height: 6),
                               DropdownButtonFormField<Role>(
                                 initialValue: _selectedRole,
+                                isExpanded: true,
                                 decoration: const InputDecoration(
                                   border: OutlineInputBorder(),
                                   contentPadding: EdgeInsets.symmetric(
-                                    horizontal: 16,
+                                    horizontal: 12,
                                   ),
                                 ),
-                                items: [
+                                items: const [
                                   DropdownMenuItem(
                                     value: Role.userAdmin,
-                                    child: Text('Admin'),
+                                    child: Text('Workspace Admin'),
+                                  ),
+                                  DropdownMenuItem(
+                                    value: Role.reviewer,
+                                    child: Text('Approver / Reviewer'),
+                                  ),
+                                  DropdownMenuItem(
+                                    value: Role.editor,
+                                    child: Text('Lease Preparer'),
                                   ),
                                   DropdownMenuItem(
                                     value: Role.userTenant,
-                                    child: Text('User'),
+                                    child: Text('Auditor / Viewer'),
                                   ),
                                 ],
                                 onChanged: (val) {
+                                  if (val == null) return;
                                   setState(() {
-                                    _selectedRole = val!;
+                                    _selectedRole = val;
+                                    _permissions = Map<String, bool>.from(
+                                      val.defaultPermissions,
+                                    );
                                   });
                                 },
                               ),
                             ],
                           ),
                         ),
-                        const SizedBox(width: 16),
+                        const SizedBox(width: 12),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1438,27 +1927,21 @@ class _UserFormSidePanelState extends ConsumerState<_UserFormSidePanel> {
                               const SizedBox(height: 6),
                               DropdownButtonFormField<String>(
                                 initialValue: _selectedDepartment,
+                                isExpanded: true,
                                 decoration: const InputDecoration(
                                   border: OutlineInputBorder(),
                                   contentPadding: EdgeInsets.symmetric(
-                                    horizontal: 16,
+                                    horizontal: 12,
                                   ),
                                 ),
-                                items:
-                                    [
-                                          'Finance',
-                                          'Accounting',
-                                          'Legal',
-                                          'Operations',
-                                          'IT',
-                                        ]
-                                        .map(
-                                          (r) => DropdownMenuItem(
-                                            value: r,
-                                            child: Text(r),
-                                          ),
-                                        )
-                                        .toList(),
+                                items: _departments
+                                    .map(
+                                      (r) => DropdownMenuItem(
+                                        value: r,
+                                        child: Text(r),
+                                      ),
+                                    )
+                                    .toList(),
                                 onChanged: (val) =>
                                     setState(() => _selectedDepartment = val!),
                               ),
@@ -1466,6 +1949,83 @@ class _UserFormSidePanelState extends ConsumerState<_UserFormSidePanel> {
                           ),
                         ),
                       ],
+                    ),
+                    const SizedBox(height: 10),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF8FAFC),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                      ),
+                      child: Text(
+                        _selectedRole.shortSummary,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFF475569),
+                        ),
+                      ),
+                    ),
+
+                    // Granular Permission Controls
+                    const SizedBox(height: 18),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        _formLabel('Granular Permissions (ICFR)'),
+                        TextButton(
+                          onPressed: () => setState(() {
+                            _permissions = Map<String, bool>.from(
+                              _selectedRole.defaultPermissions,
+                            );
+                          }),
+                          style: TextButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          child: const Text(
+                            'Reset Defaults',
+                            style: TextStyle(fontSize: 11.5),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Container(
+                      decoration: BoxDecoration(
+                        border: Border.all(color: const Color(0xFFE2E8F0)),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Column(
+                        children: PermissionKeys.all.map((p) {
+                          return SwitchListTile(
+                            dense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                            ),
+                            activeTrackColor: const Color(0xFF4F46E5),
+                            title: Text(
+                              p.label,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: Text(
+                              p.description,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: Color(0xFF64748B),
+                              ),
+                            ),
+                            value: _permissions[p.key] == true,
+                            onChanged: (v) =>
+                                setState(() => _permissions[p.key] = v),
+                          );
+                        }).toList(),
+                      ),
                     ),
 
                     if (widget.user != null) ...[
@@ -1555,8 +2115,9 @@ class _UserFormSidePanelState extends ConsumerState<_UserFormSidePanel> {
     );
   }
 
-  void _submit() {
+  Future<void> _submit() async {
     if (!_formKey.currentState!.validate()) return;
+    setState(() => _formError = null);
 
     final newUser = AuthUserProfile(
       uid: widget.user?.uid ?? '',
@@ -1567,6 +2128,7 @@ class _UserFormSidePanelState extends ConsumerState<_UserFormSidePanel> {
       lastActive: widget.user?.lastActive ?? DateTime.now(),
       department: _selectedDepartment,
       tenantId: widget.user?.tenantId,
+      permissions: Map<String, bool>.from(_permissions),
     );
 
     if (widget.user == null) {
@@ -1575,22 +2137,28 @@ class _UserFormSidePanelState extends ConsumerState<_UserFormSidePanel> {
       final currentUsers = ref.read(usersStreamProvider).value?.length ?? 0;
 
       if (currentUsers >= limit) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-              'Seat limit reached. Upgrade your plan to add more users.',
-            ),
-            backgroundColor: Color(0xFFEF4444),
-          ),
+        setState(
+          () => _formError =
+              'Seat limit reached ($currentUsers/$limit). Upgrade your plan to add more users.',
         );
         return;
       }
 
-      ref.read(userManagementProvider.notifier).addUser(newUser);
+      final err = await ref
+          .read(userManagementProvider.notifier)
+          .addUser(newUser);
+      if (err != null) {
+        if (mounted) setState(() => _formError = err);
+        return;
+      }
     } else {
-      ref
+      final err = await ref
           .read(userManagementProvider.notifier)
           .updateUser(newUser.uid, newUser);
+      if (err != null) {
+        if (mounted) setState(() => _formError = err);
+        return;
+      }
     }
 
     widget.onClose();

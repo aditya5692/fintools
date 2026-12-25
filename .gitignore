@@ -5,6 +5,7 @@ backend/node_modules/
 # Build outputs
 dist/
 backend/dist/
+backend/public/
 frontend/build/
 frontend/.dart_tool/
 

@@ -1,5 +1,5 @@
 import Decimal from 'decimal.js';
-import { FREQ_MAP, parseIsoDateUTC, computeElapsedPeriods } from '../helpers';
+import { FREQ_MAP, parseIsoDateUTC, formatIsoDateUTC, computeElapsedPeriods } from '../helpers';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -62,6 +62,7 @@ export interface CashFlowDisclosure {
     totalCashOutflowForLeases: number;
     principalPaidFinancing: number;
     interestPaidFinancing: number;
+    terminationPenaltyPaid?: number;
     shortTermAndLowValueOperating: number;
     variableLeasePaymentsOperating: number;
 }
@@ -85,12 +86,17 @@ export interface LeaseForReporting {
     subleaseIncomeForPeriod?: number;
     impairmentForPeriod?: number;
     modificationAdjustmentForPeriod?: number;
+    terminationDate?: string;
+    terminationReason?: string;
+    terminationGainLoss?: number;
     modificationHistory?: Array<{
         effectiveDate?: string;
         effectivePeriod?: number;
         previousLiability?: number;
         newLiability?: number;
         rouAdjustment?: number;
+        gainLoss?: number;
+        totalGainLossPnl?: number;
     }>;
     schedule: ScheduleRow[];
 }
@@ -131,6 +137,26 @@ export interface LeaseReportDetail {
     temporaryTimingDifference: number;
 }
 
+export interface ModificationsDisclosureSummary {
+    eventCount: number;
+    liabilityAdjustment: number;
+    rouAdjustment: number;
+    gainLossPnl: number;
+}
+
+export interface TerminationsDisclosureSummary {
+    leaseCount: number;
+    liabilityDerecognized: number;
+    rouDerecognized: number;
+    penaltyPaid: number;
+    gainLossPnl: number;
+}
+
+export interface FxDisclosureSummary {
+    liabilityFxDifference: number;
+    rouFxDifference: number; // Always 0 per Ind AS 21.23(b) (non-monetary asset at historical rate)
+}
+
 export interface ReportingSummary {
     reportingDate: string;
     periodStartDate?: string;
@@ -154,6 +180,12 @@ export interface ReportingSummary {
     totalLowValueLeaseExpense: number;
     totalVariableLeaseExpense: number;
     totalSubleaseIncome: number;
+    totalGainLossOnModification: number;
+    totalGainLossOnTermination: number;
+    totalFxTranslationDifference: number;
+    modificationsSummary: ModificationsDisclosureSummary;
+    terminationsSummary: TerminationsDisclosureSummary;
+    fxSummary: FxDisclosureSummary;
     totalUncommencedLeaseCommitments: number; // Ind AS 116.59(b)(iv)
     weightedAverageRemainingTermYears: number;
     weightedAverageDiscountRate: number;
@@ -166,6 +198,12 @@ export interface ReportingSummary {
     totalDeferredTaxLiability: number;
     netDeferredTax: number;
     totalTemporaryTimingDifference: number;
+    // 3-Column Comparative / Cumulative Audit Snapshot (Cumulative | Beginning | Current Period)
+    comparative?: {
+        priorCutoffDate: string | null;
+        cumulative: ReportingSummary;
+        beginning: ReportingSummary | null;
+    };
 }
 
 export interface ReportingResult {
@@ -180,6 +218,29 @@ export interface ReportingResult {
  * optionally aggregating P&L and roll-forward movements across `[periodStartDate, reportingDate]`.
  */
 export function generateReportingSnapshot(
+    reportingDate: string,
+    leases: LeaseForReporting[],
+    periodStartDate?: string
+): ReportingResult {
+    const current = computeReportingSnapshotCore(reportingDate, leases, periodStartDate);
+    const cumulative = computeReportingSnapshotCore(reportingDate, leases, '1900-01-01');
+    let priorCutoffDate: string | null = null;
+    let beginning: ReportingSummary | null = null;
+    if (periodStartDate) {
+        const psObj = parseIsoDateUTC(periodStartDate);
+        const cutoffObj = new Date(psObj.getTime() - 24 * 60 * 60 * 1000);
+        priorCutoffDate = formatIsoDateUTC(cutoffObj);
+        beginning = computeReportingSnapshotCore(priorCutoffDate, leases, '1900-01-01').summary;
+    }
+    current.summary.comparative = {
+        priorCutoffDate,
+        cumulative: cumulative.summary,
+        beginning,
+    };
+    return current;
+}
+
+function computeReportingSnapshotCore(
     reportingDate: string,
     leases: LeaseForReporting[],
     periodStartDate?: string
@@ -224,28 +285,55 @@ export function generateReportingSnapshot(
         ? weightedIbrNum.dividedBy(weightDenom).toDecimalPlaces(2).toNumber()
         : 0;
 
-    // Helper: extract ROU & Liability modification adjustments inside [periodStart, repDate]
-    const getModificationDeltasInRange = (leaseOrig: LeaseForReporting | undefined): { rouDelta: number; liabDelta: number } => {
-        if (!leaseOrig) return { rouDelta: 0, liabDelta: 0 };
+    // Helper: extract ROU, Liability, and P&L Gain/Loss modification adjustments inside [periodStart, repDate]
+    const getModificationDeltasInRange = (
+        leaseOrig: LeaseForReporting | undefined
+    ): { rouDelta: number; liabDelta: number; gainLoss: number; count: number } => {
+        if (!leaseOrig) return { rouDelta: 0, liabDelta: 0, gainLoss: 0, count: 0 };
         if (leaseOrig.modificationAdjustmentForPeriod != null && leaseOrig.modificationAdjustmentForPeriod !== 0) {
             return {
                 rouDelta: leaseOrig.modificationAdjustmentForPeriod,
                 liabDelta: leaseOrig.modificationAdjustmentForPeriod,
+                gainLoss: 0,
+                count: 1,
             };
         }
         const mods = leaseOrig.modificationHistory || [];
         let rouDelta = 0;
         let liabDelta = 0;
-        for (const m of mods) {
-            if (!m || !m.effectiveDate) continue;
-            const md = parseIsoDateUTC(m.effectiveDate);
-            const inRange = periodStart ? (md >= periodStart && md <= repDate) : (md.getUTCFullYear() === repDate.getUTCFullYear() && md.getUTCMonth() === repDate.getUTCMonth());
-            if (inRange) {
-                rouDelta += Number(m.rouAdjustment || 0);
-                liabDelta += Number(m.newLiability || 0) - Number(m.previousLiability || 0);
+        let gainLoss = 0;
+        let count = 0;
+        if (mods.length > 0) {
+            for (const m of mods) {
+                if (!m || !m.effectiveDate) continue;
+                const md = parseIsoDateUTC(m.effectiveDate);
+                const inRange = periodStart
+                    ? (md >= periodStart && md <= repDate)
+                    : (md.getUTCFullYear() === repDate.getUTCFullYear() && md.getUTCMonth() === repDate.getUTCMonth());
+                if (inRange) {
+                    rouDelta += Number(m.rouAdjustment || 0);
+                    liabDelta += Number(m.newLiability || 0) - Number(m.previousLiability || 0);
+                    gainLoss += Number(m.totalGainLossPnl ?? m.gainLoss ?? 0);
+                    count += 1;
+                }
+            }
+        } else {
+            // Fallback: detect implicit modification jumps directly in the schedule within [periodStart, repDate]
+            const sched = leaseOrig.schedule || [];
+            for (let i = 1; i < sched.length; i++) {
+                const cur = sched[i];
+                const prev = sched[i - 1];
+                if (cur.isTerminationRow || !isRowInRange(cur, repDate, periodStart)) continue;
+                const lJump = Number(cur.openingBalance || 0) - Number(prev.closingBalance || 0);
+                const rJump = Number(cur.openingRou || 0) - Number(prev.closingRou || 0);
+                if (Math.abs(lJump) > 0.5 || Math.abs(rJump) > 0.5) {
+                    liabDelta += lJump;
+                    rouDelta += rJump;
+                    count += 1;
+                }
             }
         }
-        return { rouDelta: round2(rouDelta), liabDelta: round2(liabDelta) };
+        return { rouDelta: round2(rouDelta), liabDelta: round2(liabDelta), gainLoss: round2(gainLoss), count };
     };
 
     // ROU Asset Roll-Forward grouped by Asset Class (Ind AS 116.53(a), (h), (j) & Schedule III)
@@ -289,12 +377,19 @@ export function generateReportingSnapshot(
         bucket.closingRou = round2(bucket.closingRou + d.closingROU);
     }
 
-    // Lease Liability Movement Reconciliation (Ind AS 7.44A)
+    // Lease Liability Movement Reconciliation (Ind AS 7.44A) & Separate Event Summaries
     let liabOpening = new Decimal(0);
     let liabAdditions = new Decimal(0);
     let liabModifications = new Decimal(0);
+    let rouModificationsTotal = new Decimal(0);
+    let modGainLossTotal = new Decimal(0);
+    let modEventCount = 0;
     let liabFx = new Decimal(0);
     let liabTerminations = new Decimal(0);
+    let rouTerminationsTotal = new Decimal(0);
+    let termLeaseCount = 0;
+    let totalTerminationPenaltyDec = new Decimal(0);
+    let totalGainLossOnTerminationDec = new Decimal(0);
     let day0AdvanceExcludedPayments = new Decimal(0);
 
     for (const d of leaseDetails) {
@@ -308,6 +403,9 @@ export function generateReportingSnapshot(
         }
         const modDeltas = getModificationDeltasInRange(leaseOrig);
         liabModifications = liabModifications.plus(modDeltas.liabDelta);
+        rouModificationsTotal = rouModificationsTotal.plus(modDeltas.rouDelta);
+        modGainLossTotal = modGainLossTotal.plus(modDeltas.gainLoss);
+        modEventCount += modDeltas.count;
         const schedRows = leaseOrig?.schedule || [];
         const fxSum = schedRows
             .filter(r => isRowInRange(r, repDate, periodStart))
@@ -328,7 +426,24 @@ export function generateReportingSnapshot(
 
         const termRow = schedRows.find(r => r.isTerminationRow && isRowInRange(r, repDate, periodStart));
         if (termRow) {
+            termLeaseCount += 1;
             liabTerminations = liabTerminations.plus(termRow.openingBalance || 0);
+            rouTerminationsTotal = rouTerminationsTotal.plus(termRow.openingRou || 0);
+            const termPenalty = termRow.payment || 0;
+            if (termPenalty > 0) {
+                totalTerminationPenaltyDec = totalTerminationPenaltyDec.plus(termPenalty);
+            }
+            const computedTermGL = leaseOrig?.terminationGainLoss != null
+                ? leaseOrig.terminationGainLoss
+                : ((termRow.openingBalance || 0) - (termRow.openingRou || 0) - termPenalty);
+            totalGainLossOnTerminationDec = totalGainLossOnTerminationDec.plus(computedTermGL);
+        } else if (leaseOrig?.status === 'TERMINATED' && leaseOrig.terminationDate && leaseOrig.terminationGainLoss != null) {
+            const td = parseIsoDateUTC(leaseOrig.terminationDate);
+            const inRange = periodStart ? (td >= periodStart && td <= repDate) : (td.getUTCFullYear() === repDate.getUTCFullYear() && td.getUTCMonth() === repDate.getUTCMonth());
+            if (inRange) {
+                termLeaseCount += 1;
+                totalGainLossOnTerminationDec = totalGainLossOnTerminationDec.plus(leaseOrig.terminationGainLoss);
+            }
         }
     }
 
@@ -345,7 +460,7 @@ export function generateReportingSnapshot(
     const totalSubleaseIncome = sum(leases.map(l => l.subleaseIncomeForPeriod || 0));
 
     const totalUndiscounted = sum(leaseDetails.map(d => d.maturityAnalysis.totalUndiscountedLeasePayments));
-    const totalFutureFinanceCharges = round2(Math.max(0, totalUndiscounted - totalClosingLiability));
+    const totalFutureFinanceCharges = sum(leaseDetails.map(d => d.maturityAnalysis.lessFutureFinanceCharges));
 
     const totalDeferredTaxAsset = sum(leaseDetails.map(d => d.deferredTaxAsset));
     const totalDeferredTaxLiability = sum(leaseDetails.map(d => d.deferredTaxLiability));
@@ -375,6 +490,26 @@ export function generateReportingSnapshot(
         totalLowValueLeaseExpense,
         totalVariableLeaseExpense,
         totalSubleaseIncome,
+        totalGainLossOnModification: modGainLossTotal.toDecimalPlaces(2).toNumber(),
+        totalGainLossOnTermination: totalGainLossOnTerminationDec.toDecimalPlaces(2).toNumber(),
+        totalFxTranslationDifference: liabFx.toDecimalPlaces(2).toNumber(),
+        modificationsSummary: {
+            eventCount: modEventCount,
+            liabilityAdjustment: liabModifications.toDecimalPlaces(2).toNumber(),
+            rouAdjustment: rouModificationsTotal.toDecimalPlaces(2).toNumber(),
+            gainLossPnl: modGainLossTotal.toDecimalPlaces(2).toNumber(),
+        },
+        terminationsSummary: {
+            leaseCount: termLeaseCount,
+            liabilityDerecognized: liabTerminations.toDecimalPlaces(2).toNumber(),
+            rouDerecognized: rouTerminationsTotal.toDecimalPlaces(2).toNumber(),
+            penaltyPaid: totalTerminationPenaltyDec.toDecimalPlaces(2).toNumber(),
+            gainLossPnl: totalGainLossOnTerminationDec.toDecimalPlaces(2).toNumber(),
+        },
+        fxSummary: {
+            liabilityFxDifference: liabFx.toDecimalPlaces(2).toNumber(),
+            rouFxDifference: 0,
+        },
         totalUncommencedLeaseCommitments: sum(leaseDetails.map(d => d.uncommencedCommitment)),
         weightedAverageRemainingTermYears,
         weightedAverageDiscountRate,
@@ -405,10 +540,15 @@ export function generateReportingSnapshot(
         },
         cashFlowDisclosure: {
             totalCashOutflowForLeases: round2(
-                totalPaymentForPeriod + totalShortTermLeaseExpense + totalLowValueLeaseExpense + totalVariableLeaseExpense
+                totalPaymentForPeriod +
+                totalTerminationPenaltyDec.toNumber() +
+                totalShortTermLeaseExpense +
+                totalLowValueLeaseExpense +
+                totalVariableLeaseExpense
             ),
             principalPaidFinancing: totalPrincipalPaid,
             interestPaidFinancing: totalInterestForPeriod,
+            terminationPenaltyPaid: totalTerminationPenaltyDec.toDecimalPlaces(2).toNumber(),
             shortTermAndLowValueOperating: round2(totalShortTermLeaseExpense + totalLowValueLeaseExpense),
             variableLeasePaymentsOperating: totalVariableLeaseExpense,
         },
@@ -617,10 +757,14 @@ function computeLeaseAtDate(
             if (r.date) {
                 const rd = parseIsoDateUTC(r.date);
                 if (rd >= periodStart && rd <= repDate) {
+                    if (r.isTerminationRow) {
+                        // Ind AS 7.43-44A: Termination derecognition is non-cash; settlement penalty is disclosed separately, not as liability principal/payment.
+                        continue;
+                    }
                     interestForPeriod = interestForPeriod.plus(r.interest || 0);
                     paymentForPeriod = paymentForPeriod.plus(r.payment || 0);
-                    const prin = r.principalReduction != null ? r.principalReduction : (r.payment || 0) - (r.interest || 0);
-                    principalForPeriod = principalForPeriod.plus(prin);
+                    const rawPrin = r.principalReduction != null ? r.principalReduction : (r.payment || 0) - (r.interest || 0);
+                    principalForPeriod = principalForPeriod.plus(Math.max(0, rawPrin));
                     depForPeriod = depForPeriod.plus(r.depreciation || 0);
                 }
             }
@@ -628,14 +772,15 @@ function computeLeaseAtDate(
     } else if (currentRow) {
         openingLiab = currentRow.openingBalance ?? 0;
         openingROU = currentRow.openingRou ?? 0;
-        interestForPeriod = new Decimal(currentRow.interest || 0);
-        paymentForPeriod = new Decimal(currentRow.payment || 0);
-        principalForPeriod = new Decimal(
-            currentRow.principalReduction != null
+        if (!currentRow.isTerminationRow) {
+            interestForPeriod = new Decimal(currentRow.interest || 0);
+            paymentForPeriod = new Decimal(currentRow.payment || 0);
+            const rawCurPrin = currentRow.principalReduction != null
                 ? currentRow.principalReduction
-                : (currentRow.payment || 0) - (currentRow.interest || 0)
-        );
-        depForPeriod = new Decimal(currentRow.depreciation || 0);
+                : (currentRow.payment || 0) - (currentRow.interest || 0);
+            principalForPeriod = new Decimal(Math.max(0, rawCurPrin));
+            depForPeriod = new Decimal(currentRow.depreciation || 0);
+        }
     } else {
         openingLiab = lease.initialLiability;
         openingROU = lease.initialROU;
@@ -657,13 +802,19 @@ function computeLeaseAtDate(
     let year1 = new Decimal(0), year2 = new Decimal(0), year3 = new Decimal(0);
     let year4 = new Decimal(0), year5 = new Decimal(0), year6Plus = new Decimal(0);
     let totalUndiscounted = new Decimal(0);
+    let totalFutureInterest = new Decimal(0);
+    let hitFutureTermination = false;
     let currentPrincipal = new Decimal(0);
     let remainingPeriodsCount = 0;
 
     for (let i = matchedIndex + 1; i < schedule.length; i++) {
         const r = schedule[i];
-        if (r.isTerminationRow) break;
+        if (r.isTerminationRow) {
+            hitFutureTermination = true;
+            break;
+        }
         const pay = new Decimal(r.payment || 0);
+        totalFutureInterest = totalFutureInterest.plus(r.interest || 0);
         remainingPeriodsCount += 1;
 
         // Calculate exact months ahead from reportingDate (handles monthly, quarterly, semi-annual, annual!)
@@ -681,10 +832,10 @@ function computeLeaseAtDate(
         if (monthsAhead <= 12) {
             lessThanOneYear = lessThanOneYear.plus(pay);
             year1 = year1.plus(pay);
-            const prin = r.principalReduction != null
-                ? new Decimal(r.principalReduction)
-                : pay.minus(r.interest || 0);
-            currentPrincipal = currentPrincipal.plus(prin);
+            // Net liability reduction over next 12 months (Opening - Closing) properly nets any rent-free
+            // accrued interest capitalisations against subsequent principal repayments (Ind AS 1.69 / Schedule III).
+            const netLiabReduction = new Decimal(r.openingBalance ?? 0).minus(r.closingBalance ?? 0);
+            currentPrincipal = currentPrincipal.plus(netLiabReduction);
         } else if (monthsAhead <= 24) {
             oneToFiveYears = oneToFiveYears.plus(pay);
             year2 = year2.plus(pay);
@@ -710,7 +861,11 @@ function computeLeaseAtDate(
     );
     const nonCurrentLeaseLiability = round2(Math.max(0, closingLiab - currentLeaseLiability));
     const totalUndiscountedNum = totalUndiscounted.toDecimalPlaces(2).toNumber();
-    const lessFutureFinanceCharges = round2(Math.max(0, totalUndiscountedNum - closingLiab));
+    // If a future termination row truncates payments after reportingDate, use exact scheduled future interest
+    // so Future Finance Charges stays accurate instead of clamping to 0.
+    const lessFutureFinanceCharges = hitFutureTermination
+        ? totalFutureInterest.toDecimalPlaces(2).toNumber()
+        : round2(Math.max(0, totalUndiscountedNum - closingLiab));
 
     const maturityAnalysis: MaturityAnalysis = {
         lessThanOneYear: lessThanOneYear.toDecimalPlaces(2).toNumber(),

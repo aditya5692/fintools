@@ -2,6 +2,7 @@ import Decimal from 'decimal.js';
 import {
     computePeriodicRate,
     addMonthsSafe,
+    addDaysUTC,
     parseIsoDateUTC,
     formatIsoDateUTC,
     getPaymentTimingFraction,
@@ -84,8 +85,24 @@ export function generateAmortizationSchedule(
 
         cashFlows.forEach((payment, index) => {
             const period = index + 1;
-            const dateOffset = paymentTiming === 'BEGINNING' ? monthsPerPeriod * index : monthsPerPeriod * period;
-            const formattedDate = formatIsoDateUTC(addMonthsSafe(baseDate, dateOffset));
+            let formattedDate: string;
+            if (options.periodStartDates && options.periodStartDates[index]) {
+                if (paymentTiming === 'BEGINNING') {
+                    formattedDate = options.periodStartDates[index];
+                } else if (index + 1 < options.periodStartDates.length) {
+                    formattedDate = formatIsoDateUTC(addDaysUTC(parseIsoDateUTC(options.periodStartDates[index + 1]), -1));
+                } else {
+                    formattedDate = formatIsoDateUTC(
+                        addDaysUTC(addMonthsSafe(parseIsoDateUTC(options.periodStartDates[index]), monthsPerPeriod), -1)
+                    );
+                }
+            } else {
+                const periodDate =
+                    paymentTiming === 'BEGINNING'
+                        ? addMonthsSafe(baseDate, monthsPerPeriod * index)
+                        : addDaysUTC(addMonthsSafe(baseDate, monthsPerPeriod * period), -1);
+                formattedDate = formatIsoDateUTC(periodDate);
+            }
             schedule.push({
                 period,
                 date: formattedDate,
@@ -131,22 +148,25 @@ export function generateAmortizationSchedule(
         const paymentDec = new Decimal(payment);
 
         // Date convention:
-        //   BEGINNING -> payment due at start of period (Period 1 = commencementDate)
-        //   END/MID/CUSTOM -> period end date
+        //   BEGINNING -> payment due at start of period (Period 1 = commencementDate, e.g. 01-04-2025)
+        //   END/MID/CUSTOM -> inclusive end date of the period (next period start - 1 day, e.g. 30-04-2025)
+        //   so the first period month (e.g. April 2025) is never skipped and FY cut-offs align cleanly (31-03-2026).
         let formattedDate: string;
         if (options.periodStartDates && options.periodStartDates[index]) {
             if (paymentTiming === 'BEGINNING') {
                 formattedDate = options.periodStartDates[index];
             } else if (index + 1 < options.periodStartDates.length) {
-                formattedDate = options.periodStartDates[index + 1];
+                formattedDate = formatIsoDateUTC(addDaysUTC(parseIsoDateUTC(options.periodStartDates[index + 1]), -1));
             } else {
-                formattedDate = formatIsoDateUTC(addMonthsSafe(parseIsoDateUTC(options.periodStartDates[index]), monthsPerPeriod));
+                formattedDate = formatIsoDateUTC(
+                    addDaysUTC(addMonthsSafe(parseIsoDateUTC(options.periodStartDates[index]), monthsPerPeriod), -1)
+                );
             }
         } else {
             const periodDate =
                 paymentTiming === 'BEGINNING'
                     ? addMonthsSafe(baseDate, monthsPerPeriod * index)
-                    : addMonthsSafe(baseDate, monthsPerPeriod * period);
+                    : addDaysUTC(addMonthsSafe(baseDate, monthsPerPeriod * period), -1);
             formattedDate = formatIsoDateUTC(periodDate);
         }
 
@@ -187,8 +207,13 @@ export function generateAmortizationSchedule(
             interestExpense = currentLiability.times(ratePerPeriod).toDecimalPlaces(4);
         }
 
-        const principalReduction = liabilityPayment.minus(interestExpense).toDecimalPlaces(4);
-        const closingLiability = currentLiability.minus(principalReduction).toDecimalPlaces(4);
+        // Closing Liability = Opening Liability + Interest Expense - Liability Payment (Ind AS 116.36).
+        // Principal Repaid is always non-negative (>= 0): during rent-free months (payment = 0) or
+        // Day-0 Advance Period 1 (liabilityPayment = 0, advance capitalized to ROU per Ind AS 116.26),
+        // accrued interest capitalises into Closing Liability and Principal Repaid is 0 (never negative).
+        const closingLiability = currentLiability.plus(interestExpense).minus(liabilityPayment).toDecimalPlaces(4);
+        const rawPrincipal = liabilityPayment.minus(interestExpense);
+        const principalReduction = (rawPrincipal.greaterThan(0) ? rawPrincipal : new Decimal(0)).toDecimalPlaces(4);
 
         // ROU straight-line depreciation (capped so closing ROU never goes negative)
         const depThisPeriod = Decimal.min(currentRou, periodicDepreciation).toDecimalPlaces(4);
@@ -217,7 +242,8 @@ export function generateAmortizationSchedule(
 
         const liabilityRemainder = lastPeriod.closingLiability;
         if (!liabilityRemainder.isZero() && liabilityRemainder.abs().lessThan(new Decimal('0.05'))) {
-            lastPeriod.principalReduction = lastPeriod.principalReduction.plus(liabilityRemainder).toDecimalPlaces(4);
+            const adjustedPrincipal = lastPeriod.principalReduction.plus(liabilityRemainder).toDecimalPlaces(4);
+            lastPeriod.principalReduction = adjustedPrincipal.greaterThan(0) ? adjustedPrincipal : new Decimal(0);
             // Keep interest non-negative for BEGINNING final period where closing balance is already paid off
             const adjustedInterest = lastPeriod.interestExpense.minus(liabilityRemainder).toDecimalPlaces(4);
             if (adjustedInterest.greaterThanOrEqualTo(0)) {

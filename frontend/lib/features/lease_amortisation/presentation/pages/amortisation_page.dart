@@ -1,12 +1,10 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import '../../../../core/utils/formatters.dart';
 import '../../../../core/widgets/responsive_widgets.dart';
-import '../../../../core/providers/notifications_provider.dart';
 import '../../../../core/providers/user_provider.dart';
-import '../../../audit/data/audit_service.dart';
-import '../../../lease_contracts/data/lease_api_service.dart';
 import '../../../lease_contracts/data/lease_contract_model.dart';
 import '../../../lease_contracts/providers/lease_contracts_provider.dart';
 import '../../../onboarding/onboarding_provider.dart';
@@ -115,18 +113,18 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
           const Text(
             'Lease Amortisation',
             style: TextStyle(
-              fontSize: 26,
+              fontSize: 22,
               fontWeight: FontWeight.bold,
               color: Color(0xFF0F172A),
             ),
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 2),
           const Text(
             'View liability amortisation and ROU asset depreciation schedules.',
-            style: TextStyle(color: Color(0xFF64748B), fontSize: 15),
+            style: TextStyle(color: Color(0xFF64748B), fontSize: 13.5),
           ),
 
-          const SizedBox(height: 20),
+          const SizedBox(height: 12),
 
           // ─── Responsive Controls ─────────────
           Wrap(
@@ -233,17 +231,21 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
             ],
           ),
 
-          const SizedBox(height: 16),
+          const SizedBox(height: 10),
           // Lease Selection Chips
           if (filteredContracts.isNotEmpty)
             Wrap(
               spacing: 8,
-              runSpacing: 8,
+              runSpacing: 6,
               children: filteredContracts.map((c) {
                 final isSel = _selectedLeases[c.id] == true;
                 return FilterChip(
                   selected: isSel,
-                  label: Text('${c.title} (${c.termMonths}mo)'),
+                  visualDensity: VisualDensity.compact,
+                  label: Text(
+                    '${c.title} (${c.termMonths}mo)',
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
                   onSelected: (v) => setState(() => _selectedLeases[c.id] = v),
                   selectedColor: const Color(0xFFEEF2FF),
                   checkmarkColor: const Color(0xFF4F46E5),
@@ -251,7 +253,7 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
               }).toList(),
             ),
 
-          const SizedBox(height: 24),
+          const SizedBox(height: 12),
 
           if (contracts.isEmpty)
             _buildEmptyState()
@@ -260,7 +262,7 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
           else ...[
             // ─── Summary Cards ────────────────
             _buildSummaryCards(selectedContracts, activeFy, fyStartMonth),
-            const SizedBox(height: 24),
+            const SizedBox(height: 14),
             // ─── Schedule Tables ───────────────
             if (selectedContracts.length == 1) ...[
               Padding(
@@ -430,7 +432,11 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
       mobileCols: 1,
       children: [
         _kpi(
-          isFiltered ? 'Opening Liability$scopeSuffix' : 'Total Opening Liability',
+          isFiltered
+              ? 'Opening Liability$scopeSuffix'
+              : (selectedContracts.length > 1
+                    ? 'Cumulative Initial Liability'
+                    : 'Total Opening Liability'),
           '₹${_fmt(totalOpeningLiability)}',
           Icons.account_balance,
           const Color(0xFF4F46E5),
@@ -442,7 +448,11 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
           const Color(0xFFF59E0B),
         ),
         _kpi(
-          isFiltered ? 'Opening ROU$scopeSuffix' : 'Total Initial ROU',
+          isFiltered
+              ? 'Opening ROU$scopeSuffix'
+              : (selectedContracts.length > 1
+                    ? 'Cumulative Initial ROU'
+                    : 'Total Initial ROU'),
           '₹${_fmt(totalOpeningROU)}',
           Icons.real_estate_agent,
           const Color(0xFF8B5CF6),
@@ -459,10 +469,10 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
 
   Widget _kpi(String title, String value, IconData icon, Color color) {
     return Container(
-      padding: const EdgeInsets.all(20),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
       decoration: BoxDecoration(
         color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(10),
         border: Border.all(color: const Color(0xFFE2E8F0)),
       ),
       child: Column(
@@ -477,19 +487,19 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     color: Color(0xFF64748B),
-                    fontSize: 13,
+                    fontSize: 12,
                     fontWeight: FontWeight.w500,
                   ),
                 ),
               ),
-              Icon(icon, color: color.withAlpha(128), size: 20),
+              Icon(icon, color: color.withAlpha(128), size: 17),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 6),
           Text(
             value,
             style: const TextStyle(
-              fontSize: 22,
+              fontSize: 19,
               fontWeight: FontWeight.bold,
               color: Color(0xFF0F172A),
             ),
@@ -540,9 +550,14 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
       final payment = ((row['payment'] as num?) ?? 0).toDouble();
       final interest = ((row['interest'] as num?) ?? 0).toDouble();
       final closing = ((row['closingBalance'] as num?) ?? 0).toDouble();
-      final principal =
-          ((row['principalReduction'] as num?)?.toDouble()) ??
-          (payment - interest);
+      final isAdvanceDay0 =
+          idx == 0 &&
+          c.paymentTiming == 'BEGINNING' &&
+          payment > 0 &&
+          ((revisedOpeningLiab + interest - closing).abs() < 0.5);
+      final principal = isAdvanceDay0
+          ? 0.0
+          : math.max(0.0, payment - interest);
       final revisedOpeningRou = ((row['openingRou'] as num?) ?? 0).toDouble();
       final closingRou = ((row['closingRou'] as num?) ?? 0).toDouble();
       final depreciation = ((row['depreciation'] as num?) ?? 0).toDouble();
@@ -606,17 +621,22 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
         }
       }
 
-      final dateLabel = row['date'] != null
-          ? '${formatDateStrDdMmYyyy(row['date'])} (P$periodNum)'
-          : 'Period $periodNum';
+      final isTermRow = row['isTerminationRow'] == true;
+      final dateLabel = isTermRow && row['date'] != null
+          ? formatDateStrDdMmYyyy(row['date'])
+          : (row['date'] != null
+                ? '${formatDateStrDdMmYyyy(row['date'])} (P$periodNum)'
+                : 'Period $periodNum');
 
       tableRows.add(
         DataRow(
-          color: isModPoint
-              ? WidgetStateProperty.all(const Color(0xFFFEF3C7))
-              : (seenAmendment
-                    ? WidgetStateProperty.all(const Color(0xFFF0F7FF))
-                    : null),
+          color: isTermRow
+              ? WidgetStateProperty.all(const Color(0xFFFEF2F2))
+              : (isModPoint
+                    ? WidgetStateProperty.all(const Color(0xFFFEF3C7))
+                    : (seenAmendment
+                          ? WidgetStateProperty.all(const Color(0xFFF0F7FF))
+                          : null)),
           cells: [
             DataCell(
               Row(
@@ -626,12 +646,34 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                     dateLabel,
                     style: TextStyle(
                       fontWeight: FontWeight.w600,
-                      color: isModPoint
-                          ? const Color(0xFF92400E)
-                          : const Color(0xFF0F172A),
+                      color: isTermRow
+                          ? const Color(0xFF991B1B)
+                          : (isModPoint
+                                ? const Color(0xFF92400E)
+                                : const Color(0xFF0F172A)),
                     ),
                   ),
-                  if (isModPoint) ...[
+                  if (isTermRow) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFDC2626),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: const Text(
+                        'TERMINATED',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ] else if (isModPoint) ...[
                     const SizedBox(width: 6),
                     Container(
                       padding: const EdgeInsets.symmetric(
@@ -689,34 +731,50 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
             ],
             DataCell(
               Text(
-                '₹${_fmt(payment)}',
+                isTermRow
+                    ? (payment > 0 ? 'Penalty: ₹${_fmt(payment)}' : '—')
+                    : '₹${_fmt(payment)}',
                 style: TextStyle(
-                  color: const Color(0xFF2563EB),
-                  fontWeight: isModPoint ? FontWeight.bold : FontWeight.w500,
+                  color: isTermRow
+                      ? const Color(0xFF991B1B)
+                      : const Color(0xFF2563EB),
+                  fontWeight: (isModPoint || isTermRow)
+                      ? FontWeight.bold
+                      : FontWeight.w500,
                 ),
               ),
             ),
             DataCell(
               Text(
-                '₹${_fmt(interest)}',
+                isTermRow ? '—' : '₹${_fmt(interest)}',
                 style: TextStyle(
-                  color: const Color(0xFFD97706),
+                  color: isTermRow
+                      ? const Color(0xFF94A3B8)
+                      : const Color(0xFFD97706),
                   fontWeight: isModPoint ? FontWeight.bold : FontWeight.normal,
                 ),
               ),
             ),
             DataCell(
               Text(
-                '₹${_fmt(principal)}',
+                isTermRow
+                    ? 'Derec: ₹${_fmt(displayOpeningLiab)}'
+                    : '₹${_fmt(principal)}',
                 style: TextStyle(
-                  fontWeight: isModPoint ? FontWeight.bold : FontWeight.normal,
+                  color: isTermRow ? const Color(0xFF991B1B) : null,
+                  fontWeight: (isModPoint || isTermRow)
+                      ? FontWeight.bold
+                      : FontWeight.normal,
                 ),
               ),
             ),
             DataCell(
               Text(
                 '₹${_fmt(closing)}',
-                style: const TextStyle(fontWeight: FontWeight.w600),
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  color: isTermRow ? const Color(0xFF991B1B) : null,
+                ),
               ),
             ),
             if (_showROU) ...[
@@ -724,8 +782,10 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                 Text(
                   '₹${_fmt(displayOpeningRou.clamp(0, double.infinity))}',
                   style: TextStyle(
-                    color: const Color(0xFF7C3AED),
-                    fontWeight: isModPoint
+                    color: isTermRow
+                        ? const Color(0xFF991B1B)
+                        : const Color(0xFF7C3AED),
+                    fontWeight: (isModPoint || isTermRow)
                         ? FontWeight.w600
                         : FontWeight.normal,
                   ),
@@ -745,18 +805,26 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                 ),
               DataCell(
                 Text(
-                  '₹${_fmt(depreciation)}',
+                  isTermRow
+                      ? 'Derec: ₹${_fmt(displayOpeningRou.clamp(0, double.infinity))}'
+                      : '₹${_fmt(depreciation)}',
                   style: TextStyle(
-                    color: const Color(0xFF059669),
-                    fontWeight: isModPoint ? FontWeight.bold : FontWeight.normal,
+                    color: isTermRow
+                        ? const Color(0xFF991B1B)
+                        : const Color(0xFF059669),
+                    fontWeight: (isModPoint || isTermRow)
+                        ? FontWeight.bold
+                        : FontWeight.normal,
                   ),
                 ),
               ),
               DataCell(
                 Text(
                   '₹${_fmt(closingRou.clamp(0, double.infinity))}',
-                  style: const TextStyle(
-                    color: Color(0xFF7C3AED),
+                  style: TextStyle(
+                    color: isTermRow
+                        ? const Color(0xFF991B1B)
+                        : const Color(0xFF7C3AED),
                     fontWeight: FontWeight.w600,
                   ),
                 ),
@@ -778,7 +846,7 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Padding(
-            padding: const EdgeInsets.all(20),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
             child: Wrap(
               alignment: WrapAlignment.spaceBetween,
               crossAxisAlignment: WrapCrossAlignment.center,
@@ -798,7 +866,22 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      '${c.schedule.length} periods  •  ${c.paymentFrequency}  •  Current IBR ${c.discountRate}%',
+                      () {
+                        final ppy = c.paymentFrequency == 'ANNUAL'
+                            ? 1
+                            : c.paymentFrequency == 'SEMI_ANNUAL'
+                            ? 2
+                            : c.paymentFrequency == 'QUARTERLY'
+                            ? 4
+                            : 12;
+                        final perRatePct = c.ibrType == 'PERIOD_SPECIFIC'
+                            ? c.discountRate
+                            : (math.pow(1 + c.discountRate / 100.0, 1.0 / ppy) - 1) * 100.0;
+                        final perUnit = ppy == 12
+                            ? 'mo'
+                            : (ppy == 4 ? 'qtr' : (ppy == 2 ? 'half-yr' : 'yr'));
+                        return '${c.schedule.length} periods  •  ${c.paymentFrequency}  •  IBR ${c.discountRate}% p.a. (${perRatePct.toStringAsFixed(4)}%/$perUnit)';
+                      }(),
                       style: const TextStyle(
                         color: Color(0xFF64748B),
                         fontSize: 12.5,
@@ -806,79 +889,187 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                     ),
                   ],
                 ),
-                OutlinedButton.icon(
-                  onPressed: () async {
-                    try {
-                      await LeaseApiService.downloadExcel(
-                        LeaseFormData(
-                          title: c.title,
-                          leaseTermMonths: c.termMonths,
-                          monthlyPayment: c.monthlyPayment,
-                          initialDiscountRate: c.discountRate,
-                          commencementDate: c.commencementDate,
-                          endDate: c.endDate,
-                          possessionDate: c.possessionDate,
-                          rentSlabs: c.rentSlabs.isNotEmpty
-                              ? c.rentSlabs.map((s) => s.toJson()).toList()
-                              : null,
-                          advanceAdjustedPeriods: c.advanceAdjustedPeriods,
-                          initialDirectCosts: c.initialDirectCosts,
-                          prepaidLeasePayments: c.prepaidLeasePayments,
-                          leaseIncentives: c.leaseIncentives,
-                          restorationCosts: c.restorationCosts,
-                          securityDeposit: c.securityDeposit,
-                          paymentFrequency: c.paymentFrequency,
-                          paymentTiming: c.paymentTiming,
-                          ibrType: c.ibrType,
-                        ),
-                        schedule: c.schedule,
-                        initialLiability: c.initialLiability,
-                        initialROU: c.initialROU,
-                        status: c.status,
-                        modificationHistory: c.modificationHistory
-                            .map((m) => m.toJson())
-                            .toList(),
-                      );
-                      ref.read(notificationsProvider.notifier).notify(
-                        title: 'Amortisation Excel Exported',
-                        message:
-                            'Working paper for "${c.title}" (${c.schedule.length} periods) downloaded.',
-                        category: NotificationCategory.reports,
-                        severity: NotificationSeverity.success,
-                        actionRoute: '/amortisation',
-                        actionLabel: 'View schedule',
-                      );
-                      ref.read(auditServiceProvider).logEvent(
-                        action: 'Schedule Exported',
-                        module: 'Reporting',
-                        details:
-                            'Downloaded amortisation Excel working paper for "${c.title}" (${c.schedule.length} periods).',
-                      );
-                      if (mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text('Excel downloaded for "${c.title}"'),
-                            backgroundColor: const Color(0xFF10B981),
-                          ),
-                        );
-                      }
-                    } catch (e) {
-                      if (mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text('Export failed: $e'),
-                            backgroundColor: const Color(0xFFEF4444),
-                          ),
-                        );
-                      }
-                    }
-                  },
-                  icon: const Icon(Icons.download, size: 16),
-                  label: const Text('Export Excel'),
-                ),
               ],
             ),
           ),
+
+          // Compact single-line Ind AS 116.26 Day-0 Advance note
+          if (c.paymentTiming == 'BEGINNING' &&
+              c.schedule.isNotEmpty &&
+              (((c.schedule.first['payment'] as num?) ?? 0) > 0) &&
+              ((((c.schedule.first['openingBalance'] as num?)?.toDouble() ?? 0) +
+                          ((c.schedule.first['interest'] as num?)?.toDouble() ?? 0) -
+                          ((c.schedule.first['closingBalance'] as num?)?.toDouble() ?? 0))
+                      .abs() <
+                  0.5))
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              decoration: BoxDecoration(
+                color: const Color(0xFFEFF6FF),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFBFDBFE)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.info_outline,
+                    size: 15,
+                    color: Color(0xFF1D4ED8),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Advance Lease (Ind AS 116.26): Day-0 payment ₹${_fmt((c.schedule.first['payment'] as num?)?.toDouble() ?? 0)} capitalized to ROU (excluded from Opening Liab); P1 accrues ₹${_fmt((c.schedule.first['interest'] as num?)?.toDouble() ?? 0)} interest into Closing Liab (₹0.00 principal repaid) before P2 payment.',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: Color(0xFF1E3A8A),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+          // Compact single-line Rent-Free Period note (Ind AS 116.36(a))
+          if (c.schedule.any(
+            (r) =>
+                r['isTerminationRow'] != true &&
+                (((r['payment'] as num?)?.toDouble() ?? 0) == 0) &&
+                (((r['interest'] as num?)?.toDouble() ?? 0) > 0),
+          ))
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF0F9FF),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFBAE6FD)),
+              ),
+              child: const Row(
+                children: [
+                  Icon(
+                    Icons.info_outline,
+                    size: 15,
+                    color: Color(0xFF0369A1),
+                  ),
+                  SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Rent-Free Period (Ind AS 116.36(a)): During ₹0 payment holiday periods, accrued interest capitalises into Closing Lease Liability and Principal Repaid is ₹0.00.',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: Color(0xFF0C4A6E),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+          // Compact inline Early Termination Derecognition strip
+          if (c.status == 'TERMINATED' ||
+              c.schedule.any((r) => r['isTerminationRow'] == true))
+            () {
+              final termRow = c.schedule.cast<Map<String, dynamic>?>().firstWhere(
+                (r) => r?['isTerminationRow'] == true,
+                orElse: () => null,
+              );
+              final derecLiab =
+                  (termRow?['openingBalance'] as num?)?.toDouble() ?? 0.0;
+              final derecRou =
+                  (termRow?['openingRou'] as num?)?.toDouble() ?? 0.0;
+              final termPenalty =
+                  (termRow?['payment'] as num?)?.toDouble() ?? 0.0;
+              final netGL = c.terminationGainLoss ??
+                  (derecLiab - derecRou - termPenalty);
+              final isGain = netGL >= 0;
+              return Container(
+                width: double.infinity,
+                margin: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFEF2F2),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0xFFFCA5A5)),
+                ),
+                child: Wrap(
+                  spacing: 14,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.cancel_outlined,
+                          size: 15,
+                          color: Color(0xFFB91C1C),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Terminated${c.terminationDate != null ? ' ${formatDateDdMmYyyy(c.terminationDate)}' : ''} (Ind AS 116.46(a))',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF991B1B),
+                          ),
+                        ),
+                      ],
+                    ),
+                    Text(
+                      'Dr Liab: ₹${_fmt(derecLiab)}',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                    Text(
+                      'Cr ROU: ₹${_fmt(derecRou)}',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                    if (termPenalty > 0)
+                      Text(
+                        'Cr Penalty: ₹${_fmt(termPenalty)}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF991B1B),
+                        ),
+                      ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: isGain
+                            ? const Color(0xFFD1FAE5)
+                            : const Color(0xFFFEE2E2),
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Text(
+                        '${isGain ? 'Cr Gain (P&L)' : 'Dr Loss (P&L)'}: ₹${_fmt(netGL.abs())}',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: isGain
+                              ? const Color(0xFF065F46)
+                              : const Color(0xFF991B1B),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }(),
 
           // Highlighted Amendment Summary Strip & Color Legend
           if (detectedSummaries.isNotEmpty)
@@ -1098,12 +1289,19 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
     int fyStartMonth,
   ) {
     // Aggregate data by Calendar Month (YYYY-MM) while separating amendment
-    // remeasurements cleanly into dedicated Liability & ROU Remeasurement columns.
+    // remeasurements and early termination derecognitions cleanly into dedicated columns.
     final Map<String, Map<String, double>> agg = {};
     final Map<String, List<String>> activeLeasesByMonth = {};
     final Map<String, List<String>> modEventsByMonth = {};
+    final Map<String, List<String>> termEventsByMonth = {};
     final Map<String, List<String>> newLeasesByMonth = {};
+    final List<Map<String, dynamic>> portfolioTermDetails = [];
     bool hasAnyPortfolioMod = false;
+    bool hasAnyPortfolioTerm = false;
+    double totalPortTermLiab = 0.0;
+    double totalPortTermRou = 0.0;
+    double totalPortTermPenalty = 0.0;
+    double totalPortTermGL = 0.0;
 
     for (final c in contracts) {
       final modByPeriod = <int, LeaseModificationRecord>{};
@@ -1127,23 +1325,34 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
             'payment': 0.0,
             'interest': 0.0,
             'principalReduction': 0.0,
+            'liabDerec': 0.0,
             'closingBalance': 0.0,
             'carryOpeningRou': 0.0,
             'rouRemeas': 0.0,
             'depreciation': 0.0,
+            'rouDerec': 0.0,
             'closingRou': 0.0,
+            'termPenalty': 0.0,
+            'termGainLoss': 0.0,
+            'nonTermCount': 0.0,
           },
         );
 
         final periodNum = ((row['period'] as num?)?.toInt()) ?? (i + 1);
+        final isTermRow = row['isTerminationRow'] == true;
         final revisedOpenLiab = ((row['openingBalance'] as num?) ?? 0).toDouble();
         final revisedOpenRou = ((row['openingRou'] as num?) ?? 0).toDouble();
         final payment = ((row['payment'] as num?) ?? 0).toDouble();
         final interest = ((row['interest'] as num?) ?? 0).toDouble();
-        final principalRed =
-            ((row['principalReduction'] as num?)?.toDouble()) ??
-            (payment - interest);
         final closingLiab = ((row['closingBalance'] as num?) ?? 0).toDouble();
+        final isAdvanceDay0 =
+            i == 0 &&
+            c.paymentTiming == 'BEGINNING' &&
+            payment > 0 &&
+            ((revisedOpenLiab + interest - closingLiab).abs() < 0.5);
+        final principalRed = isAdvanceDay0
+            ? 0.0
+            : math.max(0.0, payment - interest);
         final depreciation = ((row['depreciation'] as num?) ?? 0).toDouble();
         final closingRou = ((row['closingRou'] as num?) ?? 0).toDouble();
 
@@ -1159,9 +1368,10 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
         final liabJump = i > 0 ? (revisedOpenLiab - prevClosingLiab) : 0.0;
         final rouJump = i > 0 ? (revisedOpenRou - prevClosingRou) : 0.0;
         final isModPoint =
-            modRec != null ||
-            row['isModificationPoint'] == true ||
-            (i > 0 && (liabJump.abs() > 0.5 || rouJump.abs() > 0.5));
+            !isTermRow &&
+            (modRec != null ||
+                row['isModificationPoint'] == true ||
+                (i > 0 && (liabJump.abs() > 0.5 || rouJump.abs() > 0.5)));
 
         final double liabAdj = isModPoint
             ? (modRec != null
@@ -1184,7 +1394,7 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
               );
         }
 
-        if (i == 0) {
+        if (i == 0 && !isTermRow) {
           newLeasesByMonth
               .putIfAbsent(bucketKey, () => [])
               .add('${c.title} (+₹${_fmt(revisedOpenLiab)})');
@@ -1194,23 +1404,64 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
         final carryRou = isModPoint ? prevClosingRou : revisedOpenRou;
 
         final periodData = agg[bucketKey]!;
-        activeLeasesByMonth.putIfAbsent(bucketKey, () => []).add(c.title);
+        activeLeasesByMonth
+            .putIfAbsent(bucketKey, () => [])
+            .add(isTermRow ? '${c.title} (Terminated)' : c.title);
         periodData['carryOpeningLiab'] =
             periodData['carryOpeningLiab']! + carryLiab;
         periodData['liabRemeas'] = periodData['liabRemeas']! + liabAdj;
         periodData['revisedOpeningLiab'] =
             periodData['revisedOpeningLiab']! + revisedOpenLiab;
-        periodData['payment'] = periodData['payment']! + payment;
-        periodData['interest'] = periodData['interest']! + interest;
-        periodData['principalReduction'] =
-            periodData['principalReduction']! + principalRed;
         periodData['closingBalance'] =
             periodData['closingBalance']! + closingLiab;
         periodData['carryOpeningRou'] =
             periodData['carryOpeningRou']! + carryRou;
         periodData['rouRemeas'] = periodData['rouRemeas']! + rouAdj;
-        periodData['depreciation'] = periodData['depreciation']! + depreciation;
         periodData['closingRou'] = periodData['closingRou']! + closingRou;
+
+        if (isTermRow) {
+          hasAnyPortfolioTerm = true;
+          final derecLiab = revisedOpenLiab;
+          final derecRou = revisedOpenRou.clamp(0.0, double.infinity);
+          final termPen = payment;
+          final gl = c.terminationGainLoss ?? (derecLiab - derecRou - termPen);
+          periodData['liabDerec'] = periodData['liabDerec']! + derecLiab;
+          periodData['rouDerec'] = periodData['rouDerec']! + derecRou;
+          periodData['termPenalty'] = periodData['termPenalty']! + termPen;
+          periodData['termGainLoss'] = periodData['termGainLoss']! + gl;
+          totalPortTermLiab += derecLiab;
+          totalPortTermRou += derecRou;
+          totalPortTermPenalty += termPen;
+          totalPortTermGL += gl;
+
+          final dateLbl = c.terminationDate != null
+              ? formatDateDdMmYyyy(c.terminationDate)
+              : (rawDate != null ? formatDateStrDdMmYyyy(rawDate) : bucketKey);
+          final glLbl = gl >= 0
+              ? 'Cr Gain ₹${_fmt(gl)}'
+              : 'Dr Loss ₹${_fmt(gl.abs())}';
+          termEventsByMonth
+              .putIfAbsent(bucketKey, () => [])
+              .add(
+                '${c.title} ($dateLbl): Dr Liab ₹${_fmt(derecLiab)} | Cr ROU ₹${_fmt(derecRou)}${termPen > 0 ? ' | Cr Penalty ₹${_fmt(termPen)}' : ''} | $glLbl',
+              );
+          portfolioTermDetails.add({
+            'title': c.title,
+            'date': dateLbl,
+            'liab': derecLiab,
+            'rou': derecRou,
+            'penalty': termPen,
+            'gl': gl,
+          });
+        } else {
+          periodData['nonTermCount'] = periodData['nonTermCount']! + 1.0;
+          periodData['payment'] = periodData['payment']! + payment;
+          periodData['interest'] = periodData['interest']! + interest;
+          periodData['principalReduction'] =
+              periodData['principalReduction']! + principalRed;
+          periodData['depreciation'] =
+              periodData['depreciation']! + depreciation;
+        }
       }
     }
 
@@ -1245,7 +1496,7 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Padding(
-            padding: const EdgeInsets.all(20),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
             child: Wrap(
               alignment: WrapAlignment.spaceBetween,
               crossAxisAlignment: WrapCrossAlignment.center,
@@ -1316,62 +1567,114 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                           },
                         ),
                       ),
-                    OutlinedButton.icon(
-                      onPressed: () async {
-                        try {
-                          final todayIso = toIsoDateString(DateTime.now());
-                          await LeaseApiService.exportPortfolio(
-                            todayIso,
-                            contracts.map((c) => c.toApiMap()).toList(),
-                          );
-                          ref.read(notificationsProvider.notifier).notify(
-                            title: 'Consolidated Excel Exported',
-                            message:
-                                'Downloaded consolidated workbook with ${contracts.length} individual lease working tabs.',
-                            category: NotificationCategory.reports,
-                            severity: NotificationSeverity.success,
-                            actionRoute: '/amortisation',
-                            actionLabel: 'View schedules',
-                          );
-                          ref.read(auditServiceProvider).logEvent(
-                            action: 'Excel Exported',
-                            module: 'Amortisation',
-                            details:
-                                'Exported consolidated multi-lease Excel workbook for ${contracts.length} selected leases.',
-                          );
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  'Downloaded consolidated Excel with ${contracts.length} separate lease tabs',
-                                ),
-                                backgroundColor: const Color(0xFF10B981),
-                              ),
-                            );
-                          }
-                        } catch (e) {
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text('Excel export failed: $e'),
-                                backgroundColor: const Color(0xFFEF4444),
-                              ),
-                            );
-                          }
-                        }
-                      },
-                      icon: const Icon(Icons.download, size: 16),
-                      label: Text('Export Consolidated Excel (${contracts.length} Leases)'),
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: const Color(0xFF3B82F6),
-                        side: const BorderSide(color: Color(0xFF3B82F6)),
-                      ),
-                    ),
                   ],
                 ),
               ],
             ),
           ),
+
+          // Compact inline Portfolio Early Terminations Derecognition Strip
+          if (hasAnyPortfolioTerm)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFEF2F2),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFFFCA5A5)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Wrap(
+                    spacing: 14,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(
+                            Icons.cancel_outlined,
+                            size: 15,
+                            color: Color(0xFFB91C1C),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            'Portfolio Early Terminations (${portfolioTermDetails.length} Lease${portfolioTermDetails.length == 1 ? '' : 's'} — Ind AS 116.46(a))',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF991B1B),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Text(
+                        'Dr Liab: ₹${_fmt(totalPortTermLiab)}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                      Text(
+                        'Cr ROU: ₹${_fmt(totalPortTermRou)}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                      if (totalPortTermPenalty > 0)
+                        Text(
+                          'Cr Penalty: ₹${_fmt(totalPortTermPenalty)}',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFF991B1B),
+                          ),
+                        ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: totalPortTermGL >= 0
+                              ? const Color(0xFFD1FAE5)
+                              : const Color(0xFFFEE2E2),
+                          borderRadius: BorderRadius.circular(5),
+                        ),
+                        child: Text(
+                          '${totalPortTermGL >= 0 ? 'Cr Gain (P&L)' : 'Dr Loss (P&L)'}: ₹${_fmt(totalPortTermGL.abs())}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: totalPortTermGL >= 0
+                                ? const Color(0xFF065F46)
+                                : const Color(0xFF991B1B),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  ...termEventsByMonth.entries.expand(
+                    (e) => e.value.map(
+                      (msg) => Text(
+                        '• ${_formatMonthKey(e.key)} — $msg',
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: Color(0xFF7F1D1D),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
 
           // Highlighted Portfolio Amendments & Mid-Stream Additions Summary
           if (modEventsByMonth.isNotEmpty)
@@ -1470,12 +1773,16 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                 const DataColumn(label: Text('Total Payment')),
                 const DataColumn(label: Text('Total Interest')),
                 const DataColumn(label: Text('Total Principal')),
+                if (hasAnyPortfolioTerm)
+                  const DataColumn(label: Text('Liab Derec.')),
                 const DataColumn(label: Text('Total Closing')),
                 if (_showROU) ...[
                   const DataColumn(label: Text('Total ROU Opening')),
                   if (hasAnyPortfolioMod)
                     const DataColumn(label: Text('ROU Remeas. (+/−)')),
                   const DataColumn(label: Text('Total Depreciation')),
+                  if (hasAnyPortfolioTerm)
+                    const DataColumn(label: Text('ROU Derec.')),
                   const DataColumn(label: Text('Total ROU Closing')),
                 ],
               ],
@@ -1483,24 +1790,29 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                 final row = agg[monthKey]!;
                 final activeList = activeLeasesByMonth[monthKey] ?? const [];
                 final isAmendedMonth = modEventsByMonth.containsKey(monthKey);
+                final isTermMonth = termEventsByMonth.containsKey(monthKey);
                 final hasNewLease =
                     monthKey != firstMonth &&
                     newLeasesByMonth.containsKey(monthKey);
 
                 final payment = row['payment']!;
                 final interest = row['interest']!;
-                final principal =
-          ((row['principalReduction'] as num?)?.toDouble()) ??
-          (payment - interest);
+                final principal = row['principalReduction']!;
                 final liabRemeas = row['liabRemeas']!;
                 final rouRemeas = row['rouRemeas']!;
+                final liabDerec = row['liabDerec']!;
+                final rouDerec = row['rouDerec']!;
+                final termPenalty = row['termPenalty']!;
+                final hasNonTermRows = (row['nonTermCount'] ?? 0) > 0;
 
                 return DataRow(
-                  color: isAmendedMonth
-                      ? WidgetStateProperty.all(const Color(0xFFFEF3C7))
-                      : (hasNewLease
-                            ? WidgetStateProperty.all(const Color(0xFFECFDF5))
-                            : null),
+                  color: isTermMonth
+                      ? WidgetStateProperty.all(const Color(0xFFFEF2F2))
+                      : (isAmendedMonth
+                            ? WidgetStateProperty.all(const Color(0xFFFEF3C7))
+                            : (hasNewLease
+                                  ? WidgetStateProperty.all(const Color(0xFFECFDF5))
+                                  : null)),
                   cells: [
                     DataCell(
                       Row(
@@ -1510,11 +1822,37 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                             _formatMonthKey(monthKey),
                             style: TextStyle(
                               fontWeight: FontWeight.w600,
-                              color: isAmendedMonth
-                                  ? const Color(0xFF92400E)
-                                  : const Color(0xFF0F172A),
+                              color: isTermMonth
+                                  ? const Color(0xFF991B1B)
+                                  : (isAmendedMonth
+                                        ? const Color(0xFF92400E)
+                                        : const Color(0xFF0F172A)),
                             ),
                           ),
+                          if (isTermMonth) ...[
+                            const SizedBox(width: 6),
+                            Tooltip(
+                              message: (termEventsByMonth[monthKey] ?? []).join('\n'),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFDC2626),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: const Text(
+                                  'TERMINATED',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                           if (isAmendedMonth) ...[
                             const SizedBox(width: 6),
                             Container(
@@ -1569,9 +1907,11 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                             vertical: 3,
                           ),
                           decoration: BoxDecoration(
-                            color: activeList.length == contracts.length
-                                ? const Color(0xFFECFDF5)
-                                : const Color(0xFFF1F5F9),
+                            color: isTermMonth
+                                ? const Color(0xFFFEE2E2)
+                                : (activeList.length == contracts.length
+                                      ? const Color(0xFFECFDF5)
+                                      : const Color(0xFFF1F5F9)),
                             borderRadius: BorderRadius.circular(12),
                           ),
                           child: Text(
@@ -1579,9 +1919,11 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                             style: TextStyle(
                               fontSize: 11.5,
                               fontWeight: FontWeight.w600,
-                              color: activeList.length == contracts.length
-                                  ? const Color(0xFF047857)
-                                  : const Color(0xFF475569),
+                              color: isTermMonth
+                                  ? const Color(0xFF991B1B)
+                                  : (activeList.length == contracts.length
+                                        ? const Color(0xFF047857)
+                                        : const Color(0xFF475569)),
                             ),
                           ),
                         ),
@@ -1591,7 +1933,7 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                       Text(
                         '₹${_fmt(row['carryOpeningLiab']!)}',
                         style: TextStyle(
-                          fontWeight: isAmendedMonth
+                          fontWeight: (isAmendedMonth || isTermMonth)
                               ? FontWeight.w600
                               : FontWeight.normal,
                         ),
@@ -1628,10 +1970,18 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                     ],
                     DataCell(
                       Text(
-                        '₹${_fmt(payment)}',
+                        !hasNonTermRows
+                            ? (termPenalty > 0
+                                  ? 'Penalty: ₹${_fmt(termPenalty)}'
+                                  : '—')
+                            : (termPenalty > 0
+                                  ? '₹${_fmt(payment)} (+₹${_fmt(termPenalty)} pen.)'
+                                  : '₹${_fmt(payment)}'),
                         style: TextStyle(
-                          color: const Color(0xFF2563EB),
-                          fontWeight: isAmendedMonth
+                          color: !hasNonTermRows
+                              ? const Color(0xFF991B1B)
+                              : const Color(0xFF2563EB),
+                          fontWeight: (isAmendedMonth || isTermMonth)
                               ? FontWeight.bold
                               : FontWeight.w500,
                         ),
@@ -1639,9 +1989,11 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                     ),
                     DataCell(
                       Text(
-                        '₹${_fmt(interest)}',
+                        !hasNonTermRows ? '—' : '₹${_fmt(interest)}',
                         style: TextStyle(
-                          color: const Color(0xFFD97706),
+                          color: !hasNonTermRows
+                              ? const Color(0xFF94A3B8)
+                              : const Color(0xFFD97706),
                           fontWeight: isAmendedMonth
                               ? FontWeight.bold
                               : FontWeight.normal,
@@ -1650,18 +2002,39 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                     ),
                     DataCell(
                       Text(
-                        '₹${_fmt(principal)}',
+                        !hasNonTermRows ? '—' : '₹${_fmt(principal)}',
                         style: TextStyle(
+                          color: !hasNonTermRows
+                              ? const Color(0xFF94A3B8)
+                              : null,
                           fontWeight: isAmendedMonth
                               ? FontWeight.bold
                               : FontWeight.normal,
                         ),
                       ),
                     ),
+                    if (hasAnyPortfolioTerm)
+                      DataCell(
+                        liabDerec > 0.01
+                            ? Text(
+                                '-₹${_fmt(liabDerec)}',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w800,
+                                  color: Color(0xFFB91C1C),
+                                ),
+                              )
+                            : const Text(
+                                '—',
+                                style: TextStyle(color: Color(0xFFCBD5E1)),
+                              ),
+                      ),
                     DataCell(
                       Text(
                         '₹${_fmt(row['closingBalance']!)}',
-                        style: const TextStyle(fontWeight: FontWeight.w600),
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: isTermMonth ? const Color(0xFF991B1B) : null,
+                        ),
                       ),
                     ),
                     if (_showROU) ...[
@@ -1669,8 +2042,10 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                         Text(
                           '₹${_fmt(row['carryOpeningRou']!.clamp(0, double.infinity))}',
                           style: TextStyle(
-                            color: const Color(0xFF7C3AED),
-                            fontWeight: isAmendedMonth
+                            color: isTermMonth
+                                ? const Color(0xFF991B1B)
+                                : const Color(0xFF7C3AED),
+                            fontWeight: (isAmendedMonth || isTermMonth)
                                 ? FontWeight.w600
                                 : FontWeight.normal,
                           ),
@@ -1693,20 +2068,41 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                         ),
                       DataCell(
                         Text(
-                          '₹${_fmt(row['depreciation']!)}',
+                          !hasNonTermRows
+                              ? '—'
+                              : '₹${_fmt(row['depreciation']!)}',
                           style: TextStyle(
-                            color: const Color(0xFF059669),
+                            color: !hasNonTermRows
+                                ? const Color(0xFF94A3B8)
+                                : const Color(0xFF059669),
                             fontWeight: isAmendedMonth
                                 ? FontWeight.bold
                                 : FontWeight.normal,
                           ),
                         ),
                       ),
+                      if (hasAnyPortfolioTerm)
+                        DataCell(
+                          rouDerec > 0.01
+                              ? Text(
+                                  '-₹${_fmt(rouDerec)}',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    color: Color(0xFFB91C1C),
+                                  ),
+                                )
+                              : const Text(
+                                  '—',
+                                  style: TextStyle(color: Color(0xFFCBD5E1)),
+                                ),
+                        ),
                       DataCell(
                         Text(
                           '₹${_fmt(row['closingRou']!.clamp(0, double.infinity))}',
-                          style: const TextStyle(
-                            color: Color(0xFF7C3AED),
+                          style: TextStyle(
+                            color: isTermMonth
+                                ? const Color(0xFF991B1B)
+                                : const Color(0xFF7C3AED),
                             fontWeight: FontWeight.w600,
                           ),
                         ),

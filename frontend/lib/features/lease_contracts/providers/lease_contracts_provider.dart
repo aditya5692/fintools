@@ -80,20 +80,98 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
               ),
             )
             .toList();
-        // Self-heal any legacy duplicate IDs (e.g. bulk/sample leases created in same ms)
+        // Self-heal legacy duplicate IDs + legacy END-of-month (+1 day) dates & negative principal
         final seen = <String>{};
         bool repaired = false;
         final unique = <LeaseContractModel>[];
         for (var i = 0; i < loaded.length; i++) {
-          final c = loaded[i];
-          if (seen.add(c.id)) {
-            unique.add(c);
-          } else {
+          var c = loaded[i];
+          if (!seen.add(c.id)) {
             repaired = true;
             final freshId = '${c.id}-${i + 1}';
             seen.add(freshId);
-            unique.add(c.copyWith(id: freshId));
+            c = c.copyWith(id: freshId);
           }
+
+          // Idempotent migration: older END/MID/CUSTOM schedules dated Period 1 on
+          // (commencement + monthsPerPeriod) instead of inclusive period end (-1 day),
+          // causing the commencement month (e.g. Apr 2025) to be skipped.
+          if (c.paymentTiming != 'BEGINNING' &&
+              c.commencementDate != null &&
+              c.schedule.isNotEmpty) {
+            final monthsPerPeriod = c.paymentFrequency == 'ANNUAL'
+                ? 12
+                : c.paymentFrequency == 'SEMI_ANNUAL'
+                ? 6
+                : c.paymentFrequency == 'QUARTERLY'
+                ? 3
+                : 1;
+            final cd = c.commencementDate!;
+            final targetMonthTotal = (cd.month - 1) + monthsPerPeriod;
+            final targetYear = cd.year + (targetMonthTotal ~/ 12);
+            final targetMonth = (targetMonthTotal % 12) + 1;
+            final lastDay = DateTime.utc(targetYear, targetMonth + 1, 0).day;
+            final legacyFirstDate = DateTime.utc(
+              targetYear,
+              targetMonth,
+              cd.day > lastDay ? lastDay : cd.day,
+            );
+            final legacyFirstIso =
+                '${legacyFirstDate.year.toString().padLeft(4, '0')}-${legacyFirstDate.month.toString().padLeft(2, '0')}-${legacyFirstDate.day.toString().padLeft(2, '0')}';
+            final firstRowDate =
+                (c.schedule.first['date']?.toString() ?? '').split('T').first;
+
+            if (firstRowDate == legacyFirstIso) {
+              repaired = true;
+              final fixedSched = c.schedule.map((r) {
+                final copy = Map<String, dynamic>.from(r);
+                if (copy['isTerminationRow'] != true && copy['date'] != null) {
+                  final parsed = DateTime.tryParse(
+                    copy['date'].toString().split('T').first,
+                  );
+                  if (parsed != null) {
+                    final shifted = DateTime.utc(
+                      parsed.year,
+                      parsed.month,
+                      parsed.day - 1,
+                    );
+                    copy['date'] =
+                        '${shifted.year.toString().padLeft(4, '0')}-${shifted.month.toString().padLeft(2, '0')}-${shifted.day.toString().padLeft(2, '0')}';
+                  }
+                }
+                if (copy['isTerminationRow'] != true) {
+                  final pr = (copy['principalReduction'] as num?)?.toDouble();
+                  if (pr != null && pr < 0) {
+                    copy['principalReduction'] = 0.0;
+                  }
+                }
+                return copy;
+              }).toList();
+              c = c.copyWith(schedule: fixedSched);
+            }
+          }
+
+          // Clamp any legacy negative principalReduction on non-termination rows
+          if (c.schedule.any(
+            (r) =>
+                r['isTerminationRow'] != true &&
+                (((r['principalReduction'] as num?)?.toDouble() ?? 0) < 0),
+          )) {
+            repaired = true;
+            final fixedSched = c.schedule.map((r) {
+              final copy = Map<String, dynamic>.from(r);
+              if (copy['isTerminationRow'] != true) {
+                final pr = (copy['principalReduction'] as num?)?.toDouble();
+                if (pr != null && pr < 0) {
+                  copy['principalReduction'] = 0.0;
+                }
+              }
+              return copy;
+            }).toList();
+            c = c.copyWith(schedule: fixedSched);
+          }
+
+          unique.add(c);
         }
         state = unique;
         if (repaired) _persistToStorage();
@@ -583,42 +661,70 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
     state = state.map((c) {
       if (c.id == id) {
         List<Map<String, dynamic>> updatedSchedule = c.schedule;
-        if (terminationDate != null &&
-            c.commencementDate != null &&
-            updatedSchedule.isNotEmpty) {
-          final monthsElapsed =
-              (terminationDate.year - c.commencementDate!.year) * 12 +
-              terminationDate.month -
-              c.commencementDate!.month;
+        if (terminationDate != null && updatedSchedule.isNotEmpty) {
+          final termIso =
+              '${terminationDate.year.toString().padLeft(4, '0')}-${terminationDate.month.toString().padLeft(2, '0')}-${terminationDate.day.toString().padLeft(2, '0')}';
 
-          int divisor = 1;
-          switch (c.paymentFrequency) {
-            case 'ANNUAL':
-              divisor = 12;
-              break;
-            case 'SEMI_ANNUAL':
-              divisor = 6;
-              break;
-            case 'QUARTERLY':
-              divisor = 3;
-              break;
-            case 'MONTHLY':
-            default:
-              divisor = 1;
+          // Match exact schedule rows whose period date is on or before termination date
+          final hasDates = updatedSchedule.every(
+            (r) => r['date'] != null && r['date'].toString().length >= 10,
+          );
+          int keepCount = 0;
+          if (hasDates) {
+            for (var i = 0; i < updatedSchedule.length; i++) {
+              final rDate = updatedSchedule[i]['date'].toString().substring(0, 10);
+              if (rDate.compareTo(termIso) <= 0) {
+                keepCount = i + 1;
+              } else {
+                break;
+              }
+            }
+          } else if (c.commencementDate != null) {
+            final monthsElapsed =
+                (terminationDate.year - c.commencementDate!.year) * 12 +
+                terminationDate.month -
+                c.commencementDate!.month;
+            final divisor = c.paymentFrequency == 'ANNUAL'
+                ? 12
+                : c.paymentFrequency == 'SEMI_ANNUAL'
+                ? 6
+                : c.paymentFrequency == 'QUARTERLY'
+                ? 3
+                : 1;
+            keepCount = (monthsElapsed / divisor).floor().clamp(
+              0,
+              updatedSchedule.length,
+            );
           }
-          final periodsElapsed = (monthsElapsed / divisor).floor();
-          final keepCount = periodsElapsed.clamp(0, updatedSchedule.length);
-          final keptRows = updatedSchedule.sublist(0, keepCount);
-          final lastClosingLiab = keptRows.isNotEmpty
-              ? ((keptRows.last['closingBalance'] as num?)?.toDouble() ?? 0.0)
-              : c.initialLiability;
-          final lastClosingRou = keptRows.isNotEmpty
-              ? ((keptRows.last['closingRou'] as num?)?.toDouble() ?? 0.0)
-              : c.initialROU;
+
+          final isPreCommencement =
+              c.commencementDate != null &&
+              terminationDate.isBefore(
+                DateTime(
+                  c.commencementDate!.year,
+                  c.commencementDate!.month,
+                  c.commencementDate!.day,
+                ),
+              );
+
+          final keptRows = isPreCommencement
+              ? <Map<String, dynamic>>[]
+              : updatedSchedule.sublist(0, keepCount);
+          final lastClosingLiab = isPreCommencement
+              ? 0.0
+              : (keptRows.isNotEmpty
+                    ? ((keptRows.last['closingBalance'] as num?)?.toDouble() ??
+                          0.0)
+                    : c.initialLiability);
+          final lastClosingRou = isPreCommencement
+              ? 0.0
+              : (keptRows.isNotEmpty
+                    ? ((keptRows.last['closingRou'] as num?)?.toDouble() ?? 0.0)
+                    : c.initialROU);
 
           final derecognitionRow = <String, dynamic>{
             'period': keptRows.length + 1,
-            'date': terminationDate.toIso8601String().split('T')[0],
+            'date': termIso,
             'openingBalance': lastClosingLiab,
             'payment': 0.0,
             'interest': 0.0,
@@ -627,6 +733,7 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
             'openingRou': lastClosingRou,
             'depreciation': 0.0,
             'closingRou': 0.0,
+            'gainLossOnTermination': terminationGainLoss ?? (lastClosingLiab - lastClosingRou),
             'isTerminationRow': true,
           };
 

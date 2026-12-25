@@ -6,6 +6,7 @@
 **/*.log
 **/.DS_Store
 backend/dist
+backend/public
 frontend/build
 .git
 .env

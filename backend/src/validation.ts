@@ -84,6 +84,12 @@ export const exportSchema = z.object({
         initialLiability: z.number().optional(),
         initialROU: z.number().optional(),
         status: z.string().optional(),
+        terminationDate: flexibleIsoDate.optional(),
+        terminationReason: z.string().optional(),
+        terminationGainLoss: z.number().optional(),
+        periodStartDate: z.union([z.literal('ALL'), flexibleIsoDate]).optional(),
+        reportingDate: flexibleIsoDate.optional(),
+        taxRate: z.number().min(0).max(100).optional(),
         modificationHistory: z.array(z.any()).optional(),
     }),
 });
@@ -133,7 +139,10 @@ export const modifySchema = z.object({
 export const portfolioExportSchema = z.object({
     body: z.object({
         reportingDate: flexibleIsoDate,
-        periodStartDate: flexibleIsoDate.optional(),
+        periodStartDate: z.union([z.literal('ALL'), flexibleIsoDate]).optional(),
+        taxRate: z.number().min(0).max(100).optional().default(25.0),
+        companyName: z.string().optional(),
+        cinNumber: z.string().optional(),
         leases: z.array(z.any()).max(200, 'Maximum 200 leases for portfolio export'),
     }),
 });

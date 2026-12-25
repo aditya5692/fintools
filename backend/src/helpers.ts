@@ -98,6 +98,13 @@ export function addMonthsSafe(date: Date, months: number): Date {
 }
 
 /**
+ * Adds (or subtracts) an exact number of calendar days in UTC without DST drift.
+ */
+export function addDaysUTC(date: Date, days: number): Date {
+    return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + days));
+}
+
+/**
  * Checks whether a string matches YYYY-MM-DD (or full ISO timestamp) or DD-MM-YYYY / DD/MM/YYYY.
  */
 export function isFlexibleDateString(val: string): boolean {

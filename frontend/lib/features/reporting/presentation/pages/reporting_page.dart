@@ -36,7 +36,18 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
   bool _isLoading = false;
   bool _isExporting = false;
   bool _showYearWise = false;
+  bool _exactFigures = true;
   String? _lockedUntilDate;
+  String? _lastContractsSignature;
+
+  String _computeContractsSignature(List<LeaseContractModel> contracts) {
+    return contracts
+        .map(
+          (c) =>
+              '${c.id}:${c.status}:${c.schedule.length}:${c.modificationHistory.length}:${c.terminationDate?.toIso8601String() ?? ''}:${c.initialLiability.toStringAsFixed(2)}',
+        )
+        .join('|');
+  }
 
   @override
   void initState() {
@@ -167,6 +178,7 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
         setState(() {
           _reportData = body['data'] as Map<String, dynamic>?;
           _isReportStale = false;
+          _lastContractsSignature = _computeContractsSignature(contracts);
         });
         ref
             .read(onboardingProgressProvider.notifier)
@@ -211,10 +223,14 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
       if (selected.isEmpty) throw Exception('Select at least one lease');
       final repIso = normalizeToIsoDateOrEmpty(_dateCtrl.text.trim());
       final startIso = normalizeToIsoDateOrEmpty(_periodStartCtrl.text.trim());
+      final profile = ref.read(userProfileProvider);
       await LeaseApiService.exportPortfolio(
         repIso.isNotEmpty ? repIso : _dateCtrl.text.trim(),
         selected.map((c) => c.toApiMap()).toList(),
         periodStartDate: startIso.isNotEmpty ? startIso : null,
+        taxRate: double.tryParse(_taxRateCtrl.text.trim()) ?? 25.0,
+        companyName: profile.companyName,
+        cinNumber: profile.cinNumber,
       );
       ref
           .read(onboardingProgressProvider.notifier)
@@ -260,6 +276,20 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
     _initSelections(contracts);
     final selectedCount = _selectedLeases.values.where((v) => v).length;
 
+    // Auto-refresh Disclosures report if underlying contracts were modified/terminated/added
+    final currentSig = _computeContractsSignature(contracts);
+    if (_reportData != null &&
+        _lastContractsSignature != null &&
+        currentSig != _lastContractsSignature &&
+        !_isLoading) {
+      _lastContractsSignature = currentSig;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && contracts.isNotEmpty) {
+          _generateReport(contracts);
+        }
+      });
+    }
+
     return SingleChildScrollView(
       padding: responsivePagePadding(context),
       child: Column(
@@ -275,7 +305,7 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
           ),
           const SizedBox(height: 4),
           const Text(
-            'Select a reporting date, choose leases, and generate summary reports with downloadable Excel workings.',
+            'Select a reporting period, tax rate, and leases below to view Ind AS 116 disclosures or export the formula-linked Audit Pack Excel.',
             style: TextStyle(color: Color(0xFF64748B), fontSize: 15),
           ),
           const SizedBox(height: 24),
@@ -333,6 +363,8 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
             ],
             const SizedBox(height: 24),
             if (_reportData != null) _reportSummary(),
+            if (_reportData != null) const SizedBox(height: 24),
+            if (_reportData != null) _comparativeDisclosureTable(),
             if (_reportData != null) const SizedBox(height: 24),
             if (_reportData != null) _disclosures(),
             if (_reportData != null) const SizedBox(height: 24),
@@ -470,6 +502,22 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
           '$selectedCount of ${contracts.length} selected',
           style: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
         ),
+        FilterChip(
+          selected: _exactFigures,
+          label: Text(
+            _exactFigures ? 'Exact ₹ Figures' : 'Compact (L / Cr)',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: _exactFigures
+                  ? const Color(0xFF047857)
+                  : const Color(0xFF475569),
+            ),
+          ),
+          selectedColor: const Color(0xFFECFDF5),
+          checkmarkColor: const Color(0xFF047857),
+          onSelected: (v) => setState(() => _exactFigures = v),
+        ),
         OutlinedButton.icon(
           onPressed: _isLoading ? null : () => _generateReport(contracts),
           icon: _isLoading
@@ -503,25 +551,29 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
           ),
         ),
-        ElevatedButton.icon(
-          onPressed: _isExporting ? null : () => _exportExcel(contracts),
-          icon: _isExporting
-              ? const SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: Colors.white,
-                  ),
-                )
-              : const Icon(Icons.download, size: 18),
-          label: Text(
-            _isExporting ? 'Exporting...' : 'Download Excel',
-          ),
-          style: ElevatedButton.styleFrom(
-            backgroundColor: const Color(0xFF10B981),
-            foregroundColor: Colors.white,
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        Tooltip(
+          message:
+              'Downloads the multi-sheet Audit Pack Excel for the Period Start, Reporting Date, Tax Rate & Leases selected here (no separate popup needed).',
+          child: ElevatedButton.icon(
+            onPressed: _isExporting ? null : () => _exportExcel(contracts),
+            icon: _isExporting
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Icon(Icons.download, size: 18),
+            label: Text(
+              _isExporting ? 'Exporting...' : 'Export Audit Pack Excel',
+            ),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF10B981),
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            ),
           ),
         ),
       ],
@@ -710,6 +762,584 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
                 const Color(0xFF0F172A),
               ),
             ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _comparativeDisclosureTable() {
+    final s = _reportData!['summary'] as Map<String, dynamic>;
+    final comp = (s['comparative'] as Map<String, dynamic>?) ?? {};
+    final cum = (comp['cumulative'] as Map<String, dynamic>?) ?? s;
+    final beg = comp['beginning'] as Map<String, dynamic>?;
+    final priorCutoff = comp['priorCutoffDate']?.toString();
+    final repDateDisp = formatDateStrDdMmYyyy(s['reportingDate']);
+    final startDateDisp = s['periodStartDate'] != null
+        ? formatDateStrDdMmYyyy(s['periodStartDate'])
+        : 'Inception';
+    final begDateDisp = priorCutoff != null
+        ? formatDateStrDdMmYyyy(priorCutoff)
+        : '—';
+
+    double n(dynamic v) => (v as num?)?.toDouble() ?? 0.0;
+    double rouSum(Map<String, dynamic>? m, String key) {
+      if (m == null) return 0.0;
+      final list = (m['rouRollForwardByAssetClass'] as List?) ?? [];
+      return list.fold<double>(
+        0.0,
+        (acc, e) => acc + n((e as Map<String, dynamic>)[key]),
+      );
+    }
+
+    final cumLiab = (cum['liabilityReconciliation'] as Map<String, dynamic>?) ?? {};
+    final begLiab = (beg?['liabilityReconciliation'] as Map<String, dynamic>?) ?? {};
+    final curLiab = (s['liabilityReconciliation'] as Map<String, dynamic>?) ?? {};
+
+    final cumCf = (cum['cashFlowDisclosure'] as Map<String, dynamic>?) ?? {};
+    final begCf = (beg?['cashFlowDisclosure'] as Map<String, dynamic>?) ?? {};
+    final curCf = (s['cashFlowDisclosure'] as Map<String, dynamic>?) ?? {};
+
+    final cumMat = (cum['totalMaturityAnalysis'] as Map<String, dynamic>?) ?? {};
+    final begMat = (beg?['totalMaturityAnalysis'] as Map<String, dynamic>?) ?? {};
+
+    final rows = <DataRow>[];
+    void addSection(String title, String std) {
+      rows.add(
+        DataRow(
+          color: WidgetStateProperty.all(const Color(0xFFEEF2FF)),
+          cells: [
+            DataCell(
+              Text(
+                title,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF1E1B4B),
+                  fontSize: 13,
+                ),
+              ),
+            ),
+            const DataCell(Text('')),
+            const DataCell(Text('')),
+            const DataCell(Text('')),
+            DataCell(
+              Text(
+                std,
+                style: const TextStyle(
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xFF3730A3),
+                  fontSize: 12,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    void addLine(
+      String label,
+      double cumVal,
+      double begVal,
+      double curVal,
+      String note, {
+      bool isBold = false,
+      Color? curColor,
+    }) {
+      rows.add(
+        DataRow(
+          cells: [
+            DataCell(
+              Text(
+                label,
+                style: TextStyle(
+                  fontWeight: isBold ? FontWeight.w700 : FontWeight.normal,
+                  color: const Color(0xFF0F172A),
+                  fontSize: 13,
+                ),
+              ),
+            ),
+            DataCell(
+              Text(
+                '₹${_f(cumVal)}',
+                style: TextStyle(
+                  fontWeight: isBold ? FontWeight.w700 : FontWeight.w500,
+                  fontSize: 13,
+                ),
+              ),
+            ),
+            DataCell(
+              Text(
+                beg != null ? '₹${_f(begVal)}' : '—',
+                style: TextStyle(
+                  fontWeight: isBold ? FontWeight.w700 : FontWeight.normal,
+                  color: const Color(0xFF475569),
+                  fontSize: 13,
+                ),
+              ),
+            ),
+            DataCell(
+              Text(
+                '₹${_f(curVal)}',
+                style: TextStyle(
+                  fontWeight: isBold ? FontWeight.w700 : FontWeight.w600,
+                  color: curColor ?? const Color(0xFF0F172A),
+                  fontSize: 13,
+                ),
+              ),
+            ),
+            DataCell(
+              Text(
+                note,
+                style: const TextStyle(
+                  color: Color(0xFF64748B),
+                  fontSize: 12,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    // 1. Balance Sheet
+    addSection(
+      '1. Balance Sheet Classification (As of Reporting Date)',
+      'Ind AS 116.47 / Schedule III',
+    );
+    final cumBsRou = n(cum['totalClosingROU']);
+    final begBsRou = n(beg?['totalClosingROU']);
+    addLine(
+      'Right-of-Use (ROU) Assets — Carrying Amount',
+      cumBsRou,
+      begBsRou,
+      cumBsRou - begBsRou,
+      'Net Period Movement (Cumulative − Beginning)',
+      isBold: true,
+    );
+    final cumBsLiab = n(cum['totalClosingLiability']);
+    final begBsLiab = n(beg?['totalClosingLiability']);
+    addLine(
+      'Total Lease Liabilities — Carrying Amount',
+      cumBsLiab,
+      begBsLiab,
+      cumBsLiab - begBsLiab,
+      'Net Period Movement (Cumulative − Beginning)',
+      isBold: true,
+    );
+    final cumCurL = n(cum['totalCurrentLeaseLiability']);
+    final begCurL = n(beg?['totalCurrentLeaseLiability']);
+    addLine(
+      '   Current Lease Liabilities (Due ≤ 12 months)',
+      cumCurL,
+      begCurL,
+      cumCurL - begCurL,
+      'Principal maturing ≤ 12m',
+    );
+    final cumNonCurL = n(cum['totalNonCurrentLeaseLiability']);
+    final begNonCurL = n(beg?['totalNonCurrentLeaseLiability']);
+    addLine(
+      '   Non-Current Lease Liabilities (Due > 12 months)',
+      cumNonCurL,
+      begNonCurL,
+      cumNonCurL - begNonCurL,
+      'Total Liability − Current',
+    );
+
+    // 2. Profit & Loss
+    addSection(
+      '2. Statement of Profit & Loss',
+      'Ind AS 116.53(a)–(b), 46(a) / Ind AS 21',
+    );
+    final cumInt = n(cum['totalInterestForPeriod']);
+    final begInt = n(beg?['totalInterestForPeriod']);
+    addLine(
+      'Interest Expense on Lease Liabilities',
+      cumInt,
+      begInt,
+      beg != null ? (cumInt - begInt) : n(s['totalInterestForPeriod']),
+      'Current Period = Cumulative − Beginning',
+      curColor: const Color(0xFFD97706),
+    );
+    final cumDep = n(cum['totalDepreciationForPeriod']);
+    final begDep = n(beg?['totalDepreciationForPeriod']);
+    addLine(
+      'Depreciation Expense on ROU Assets',
+      cumDep,
+      begDep,
+      beg != null ? (cumDep - begDep) : n(s['totalDepreciationForPeriod']),
+      'Current Period = Cumulative − Beginning',
+      curColor: const Color(0xFF059669),
+    );
+    final cumSt = n(cum['totalShortTermLeaseExpense']);
+    final begSt = n(beg?['totalShortTermLeaseExpense']);
+    if (cumSt != 0 || begSt != 0 || n(s['totalShortTermLeaseExpense']) != 0) {
+      addLine(
+        'Short-Term Lease Expense (Ind AS 116.53(c))',
+        cumSt,
+        begSt,
+        beg != null ? (cumSt - begSt) : n(s['totalShortTermLeaseExpense']),
+        'Exempt ≤ 12m leases',
+      );
+    }
+    final cumLv = n(cum['totalLowValueLeaseExpense']);
+    final begLv = n(beg?['totalLowValueLeaseExpense']);
+    if (cumLv != 0 || begLv != 0 || n(s['totalLowValueLeaseExpense']) != 0) {
+      addLine(
+        'Low-Value Asset Lease Expense (Ind AS 116.53(d))',
+        cumLv,
+        begLv,
+        beg != null ? (cumLv - begLv) : n(s['totalLowValueLeaseExpense']),
+        'Exempt low-value leases',
+      );
+    }
+    final cumVar = n(cum['totalVariableLeaseExpense']);
+    final begVar = n(beg?['totalVariableLeaseExpense']);
+    if (cumVar != 0 || begVar != 0 || n(s['totalVariableLeaseExpense']) != 0) {
+      addLine(
+        'Variable Lease Expense (Ind AS 116.53(e))',
+        cumVar,
+        begVar,
+        beg != null ? (cumVar - begVar) : n(s['totalVariableLeaseExpense']),
+        'Not included in Liability',
+      );
+    }
+    final cumSub = n(cum['totalSubleaseIncome']);
+    final begSub = n(beg?['totalSubleaseIncome']);
+    if (cumSub != 0 || begSub != 0 || n(s['totalSubleaseIncome']) != 0) {
+      addLine(
+        'Income from Subleasing ROU Assets (Ind AS 116.53(f))',
+        cumSub,
+        begSub,
+        beg != null ? (cumSub - begSub) : n(s['totalSubleaseIncome']),
+        'Sublease income',
+      );
+    }
+    final cumModGl = n(cum['totalGainLossOnModification']);
+    final begModGl = n(beg?['totalGainLossOnModification']);
+    addLine(
+      'Gain / (Loss) on Lease Modifications',
+      cumModGl,
+      begModGl,
+      beg != null ? (cumModGl - begModGl) : n(s['totalGainLossOnModification']),
+      'Ind AS 116.46(a)–(b)',
+    );
+    final cumTermGl = n(cum['totalGainLossOnTermination']);
+    final begTermGl = n(beg?['totalGainLossOnTermination']);
+    addLine(
+      'Gain / (Loss) on Early Lease Termination',
+      cumTermGl,
+      begTermGl,
+      beg != null ? (cumTermGl - begTermGl) : n(s['totalGainLossOnTermination']),
+      'Derecognised Liability − ROU − Penalty',
+      curColor: const Color(0xFF047857),
+    );
+    final cumFx = n(cum['totalFxTranslationDifference']);
+    final begFx = n(beg?['totalFxTranslationDifference']);
+    addLine(
+      'Foreign Exchange Gain / (Loss) on Lease Liabilities',
+      cumFx,
+      begFx,
+      beg != null ? (cumFx - begFx) : n(s['totalFxTranslationDifference']),
+      'Ind AS 21.28',
+    );
+
+    // 3. ROU Asset Roll-Forward
+    addSection(
+      '3. Right-of-Use (ROU) Asset Roll-Forward',
+      'Ind AS 116.53(a), (h), (j)',
+    );
+    final cumRouAdd = rouSum(cum, 'additions');
+    final begRouAdd = rouSum(beg, 'additions');
+    final cumRouMod = rouSum(cum, 'modifications');
+    final begRouMod = rouSum(beg, 'modifications');
+    final cumRouDerec = rouSum(cum, 'derecognitions');
+    final begRouDerec = rouSum(beg, 'derecognitions');
+    addLine(
+      'Opening Carrying Amount (ROU)',
+      0,
+      0,
+      beg != null ? begBsRou : rouSum(s, 'openingRou'),
+      'Current Opening = Beginning Closing ROU',
+    );
+    addLine(
+      'Add: Additions during the Period',
+      cumRouAdd,
+      begRouAdd,
+      beg != null ? (cumRouAdd - begRouAdd) : rouSum(s, 'additions'),
+      'New leases commenced',
+    );
+    addLine(
+      'Add / (Less): Modifications & Remeasurements',
+      cumRouMod,
+      begRouMod,
+      beg != null ? (cumRouMod - begRouMod) : rouSum(s, 'modifications'),
+      'Ind AS 116.39–46',
+    );
+    addLine(
+      'Less: Depreciation Charge for the Period',
+      cumDep,
+      begDep,
+      beg != null ? (cumDep - begDep) : n(s['totalDepreciationForPeriod']),
+      'Ties to P&L Depreciation',
+    );
+    addLine(
+      'Less: Derecognitions on Termination',
+      cumRouDerec,
+      begRouDerec,
+      beg != null ? (cumRouDerec - begRouDerec) : rouSum(s, 'derecognitions'),
+      'Carrying ROU derecognised',
+    );
+    addLine(
+      'Closing Carrying Amount (ROU)',
+      cumBsRou,
+      begBsRou,
+      n(s['totalClosingROU']),
+      'Reconciles to Balance Sheet (0.00 diff)',
+      isBold: true,
+      curColor: const Color(0xFF7C3AED),
+    );
+
+    // 4. Lease Liability Movement Reconciliation
+    addSection(
+      '4. Lease Liability Movement Reconciliation',
+      'Ind AS 7.44A',
+    );
+    final cumLAdd = n(cumLiab['additions']);
+    final begLAdd = n(begLiab['additions']);
+    final cumLMod = n(cumLiab['modifications']);
+    final begLMod = n(begLiab['modifications']);
+    final cumLFx = n(cumLiab['fxTranslationDifference']);
+    final begLFx = n(begLiab['fxTranslationDifference']);
+    final cumLPay = n(cumLiab['cashPayments']);
+    final begLPay = n(begLiab['cashPayments']);
+    final cumLTerm = n(cumLiab['terminationsDerecognized']);
+    final begLTerm = n(begLiab['terminationsDerecognized']);
+    addLine(
+      'Opening Lease Liability',
+      0,
+      0,
+      beg != null ? begBsLiab : n(curLiab['openingLiability']),
+      'Current Opening = Beginning Closing Liability',
+    );
+    addLine(
+      'Add: Additions during the Period',
+      cumLAdd,
+      begLAdd,
+      beg != null ? (cumLAdd - begLAdd) : n(curLiab['additions']),
+      'New leases commenced',
+    );
+    addLine(
+      'Add / (Less): Lease Modifications & Remeasurements',
+      cumLMod,
+      begLMod,
+      beg != null ? (cumLMod - begLMod) : n(curLiab['modifications']),
+      'Ind AS 116.39–46',
+    );
+    addLine(
+      'Add / (Less): Foreign Exchange Translation (Ind AS 21)',
+      cumLFx,
+      begLFx,
+      beg != null ? (cumLFx - begLFx) : n(curLiab['fxTranslationDifference']),
+      'Ind AS 21',
+    );
+    addLine(
+      'Add: Interest Accretion',
+      cumInt,
+      begInt,
+      beg != null ? (cumInt - begInt) : n(curLiab['interestAccretion']),
+      'Ties to P&L Interest',
+    );
+    addLine(
+      'Less: Cash Payments (Liability Reduction)',
+      cumLPay,
+      begLPay,
+      beg != null ? (cumLPay - begLPay) : n(curLiab['cashPayments']),
+      'Excl. Day-0 advance & term. penalty',
+    );
+    addLine(
+      'Less: Derecognitions on Termination',
+      cumLTerm,
+      begLTerm,
+      beg != null ? (cumLTerm - begLTerm) : n(curLiab['terminationsDerecognized']),
+      'Carrying Liability derecognised',
+    );
+    addLine(
+      'Closing Lease Liability',
+      cumBsLiab,
+      begBsLiab,
+      n(curLiab['closingLiability']),
+      'Reconciles to Balance Sheet (0.00 diff)',
+      isBold: true,
+      curColor: const Color(0xFF4F46E5),
+    );
+
+    // 5. Cash Flow Disclosures (Ind AS 116.53(g) / Ind AS 7)
+    addSection(
+      '5. Cash Flow Disclosures (Financing & Operating)',
+      'Ind AS 116.53(g) / Ind AS 7',
+    );
+    final cumCfPrin = n(cumCf['principalPaidFinancing']);
+    final begCfPrin = n(begCf['principalPaidFinancing']);
+    addLine(
+      'Principal Paid — Financing Activities',
+      cumCfPrin,
+      begCfPrin,
+      beg != null ? (cumCfPrin - begCfPrin) : n(curCf['principalPaidFinancing']),
+      'Ind AS 7 financing outflow',
+    );
+    final cumCfInt = n(cumCf['interestPaidFinancing']);
+    final begCfInt = n(begCf['interestPaidFinancing']);
+    addLine(
+      'Interest Paid — Financing Activities',
+      cumCfInt,
+      begCfInt,
+      beg != null ? (cumCfInt - begCfInt) : n(curCf['interestPaidFinancing']),
+      'Ind AS 7.33',
+    );
+    final cumCfTot = n(cumCf['totalCashOutflowForLeases']);
+    final begCfTot = n(begCf['totalCashOutflowForLeases']);
+    addLine(
+      'Total Cash Outflow for Leases (Ind AS 116.53(g))',
+      cumCfTot,
+      begCfTot,
+      beg != null ? (cumCfTot - begCfTot) : n(curCf['totalCashOutflowForLeases']),
+      'All lease cash outflows (incl. Day-0, penalty & exempt)',
+      isBold: true,
+    );
+
+    // 6. Deferred Tax & Maturity Headline
+    addSection(
+      '6. Deferred Tax (Ind AS 12) & Maturity Summary',
+      'Ind AS 12 / Ind AS 116.58',
+    );
+    final cumDta = n(cum['totalDeferredTaxAsset']);
+    final begDta = n(beg?['totalDeferredTaxAsset']);
+    addLine(
+      'Gross Deferred Tax Asset (DTA)',
+      cumDta,
+      begDta,
+      cumDta - begDta,
+      'Current Period = DTA Movement',
+    );
+    final cumDtl = n(cum['totalDeferredTaxLiability']);
+    final begDtl = n(beg?['totalDeferredTaxLiability']);
+    addLine(
+      'Gross Deferred Tax Liability (DTL)',
+      cumDtl,
+      begDtl,
+      cumDtl - begDtl,
+      'Current Period = DTL Movement',
+    );
+    final cumNetDt = n(cum['netDeferredTax']);
+    final begNetDt = n(beg?['netDeferredTax']);
+    addLine(
+      'Net Deferred Tax Asset / (Liability) & Period Movement',
+      cumNetDt,
+      begNetDt,
+      cumNetDt - begNetDt,
+      'Current Period = P&L Deferred Tax Impact',
+      isBold: true,
+    );
+    final cumTempDiff = n(cum['totalTemporaryTimingDifference']);
+    final begTempDiff = n(beg?['totalTemporaryTimingDifference']);
+    addLine(
+      'Net Temporary Timing Difference (Closing Liab − Closing ROU)',
+      cumTempDiff,
+      begTempDiff,
+      cumTempDiff - begTempDiff,
+      'Ind AS 12 basis',
+    );
+    final cumUndisc = n(cumMat['totalUndiscountedLeasePayments']);
+    final begUndisc = n(begMat['totalUndiscountedLeasePayments']);
+    addLine(
+      'Total Undiscounted Lease Payments (Recognized)',
+      cumUndisc,
+      begUndisc,
+      cumUndisc - begUndisc,
+      'Net change in remaining commitment',
+    );
+    final cumFfc = n(cumMat['lessFutureFinanceCharges']);
+    final begFfc = n(begMat['lessFutureFinanceCharges']);
+    addLine(
+      'Less: Future Finance Charges',
+      cumFfc,
+      begFfc,
+      cumFfc - begFfc,
+      'Remaining future interest',
+    );
+
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 12),
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 6,
+              children: [
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Ind AS 116 Statutory Disclosure Schedule (Cumulative | Beginning | Current Period)',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Cumulative: Inception → $repDateDisp   •   Beginning: Inception → $begDateDisp   •   Current Period: $startDateDisp → $repDateDisp  (Matches Audit Pack Excel 1:1)',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: Color(0xFF64748B),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const Divider(color: Color(0xFFE2E8F0), height: 1),
+          ScrollableDataTable(
+            child: DataTable(
+              headingRowColor: WidgetStateProperty.all(const Color(0xFF312E81)),
+              headingTextStyle: const TextStyle(
+                fontWeight: FontWeight.w600,
+                color: Colors.white,
+                fontSize: 12.5,
+              ),
+              dataRowMinHeight: 38,
+              dataRowMaxHeight: 44,
+              columns: [
+                const DataColumn(label: Text('Disclosure Line Item / Statutory Note')),
+                DataColumn(
+                  label: Text('Cumulative\n(→ $repDateDisp)'),
+                  numeric: true,
+                ),
+                DataColumn(
+                  label: Text('Beginning\n(→ $begDateDisp)'),
+                  numeric: true,
+                ),
+                DataColumn(
+                  label: Text('Current Period\n($startDateDisp → $repDateDisp)'),
+                  numeric: true,
+                ),
+                const DataColumn(label: Text('Reference / Basis')),
+              ],
+              rows: rows,
+            ),
           ),
         ],
       ),
@@ -959,52 +1589,100 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
                       DataColumn(label: Text('Leases')),
                       DataColumn(label: Text('Opening ROU')),
                       DataColumn(label: Text('Additions')),
+                      DataColumn(label: Text('Modifications')),
                       DataColumn(label: Text('Depreciation')),
                       DataColumn(label: Text('Impairment')),
+                      DataColumn(label: Text('Derecognitions')),
                       DataColumn(label: Text('Closing ROU')),
                     ],
-                    rows: rouRows.map((raw) {
-                      final r = raw as Map<String, dynamic>;
-                      return DataRow(
-                        cells: [
-                          DataCell(
-                            Text(
-                              '${r['assetClass']}',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w600,
+                    rows: [
+                      ...rouRows.map((raw) {
+                        final r = raw as Map<String, dynamic>;
+                        return DataRow(
+                          cells: [
+                            DataCell(
+                              Text(
+                                '${r['assetClass']}',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                ),
                               ),
                             ),
-                          ),
-                          DataCell(Text('${r['leaseCount']}')),
-                          DataCell(
-                            Text('₹${_f((r['openingRou'] as num).toDouble())}'),
-                          ),
-                          DataCell(
-                            Text('₹${_f((r['additions'] as num).toDouble())}'),
-                          ),
-                          DataCell(
-                            Text(
-                              '₹${_f((r['depreciationForPeriod'] as num).toDouble())}',
-                              style: const TextStyle(color: Color(0xFF10B981)),
+                            DataCell(Text('${r['leaseCount']}')),
+                            DataCell(
+                              Text('₹${_f(((r['openingRou'] as num?) ?? 0).toDouble())}'),
                             ),
-                          ),
-                          DataCell(
-                            Text(
-                              '₹${_f((r['impairmentForPeriod'] as num).toDouble())}',
+                            DataCell(
+                              Text('₹${_f(((r['additions'] as num?) ?? 0).toDouble())}'),
                             ),
-                          ),
-                          DataCell(
-                            Text(
-                              '₹${_f((r['closingRou'] as num).toDouble())}',
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w700,
-                                color: Color(0xFF8B5CF6),
+                            DataCell(
+                              Text('₹${_f(((r['modifications'] as num?) ?? 0).toDouble())}'),
+                            ),
+                            DataCell(
+                              Text(
+                                '₹${_f(((r['depreciationForPeriod'] as num?) ?? 0).toDouble())}',
+                                style: const TextStyle(color: Color(0xFF10B981)),
                               ),
                             ),
-                          ),
-                        ],
-                      );
-                    }).toList(),
+                            DataCell(
+                              Text(
+                                '₹${_f(((r['impairmentForPeriod'] as num?) ?? 0).toDouble())}',
+                              ),
+                            ),
+                            DataCell(
+                              Text(
+                                '₹${_f(((r['derecognitions'] as num?) ?? 0).toDouble())}',
+                                style: const TextStyle(color: Color(0xFFDC2626)),
+                              ),
+                            ),
+                            DataCell(
+                              Text(
+                                '₹${_f(((r['closingRou'] as num?) ?? 0).toDouble())}',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xFF8B5CF6),
+                                ),
+                              ),
+                            ),
+                          ],
+                        );
+                      }),
+                      if (rouRows.length > 1)
+                        DataRow(
+                          color: WidgetStateProperty.all(const Color(0xFFF1F5F9)),
+                          cells: [
+                            const DataCell(
+                              Text('TOTAL', style: TextStyle(fontWeight: FontWeight.w700)),
+                            ),
+                            DataCell(
+                              Text(
+                                '${rouRows.fold<int>(0, (acc, r) => acc + (((r as Map)['leaseCount'] as num?)?.toInt() ?? 0))}',
+                                style: const TextStyle(fontWeight: FontWeight.w700),
+                              ),
+                            ),
+                            ...[
+                              'openingRou',
+                              'additions',
+                              'modifications',
+                              'depreciationForPeriod',
+                              'impairmentForPeriod',
+                              'derecognitions',
+                              'closingRou',
+                            ].map((k) {
+                              final sumVal = rouRows.fold<double>(
+                                0.0,
+                                (acc, r) => acc + (((r as Map)[k] as num?)?.toDouble() ?? 0.0),
+                              );
+                              return DataCell(
+                                Text(
+                                  '₹${_f(sumVal)}',
+                                  style: const TextStyle(fontWeight: FontWeight.w700),
+                                ),
+                              );
+                            }),
+                          ],
+                        ),
+                    ],
                   ),
                 ),
             ],
@@ -1051,16 +1729,19 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
                     liabRecon['interestAccretion'] ?? 0,
                   ),
                   _discRow(
-                    'Add / (Less): Modifications & FX',
-                    ((liabRecon['modifications'] as num?) ?? 0) +
-                        ((liabRecon['fxTranslationDifference'] as num?) ?? 0),
+                    'Add / (Less): Lease Modifications (Liability)',
+                    liabRecon['modifications'] ?? 0,
+                  ),
+                  _discRow(
+                    'Add / (Less): Foreign Exchange Translation (Ind AS 21)',
+                    liabRecon['fxTranslationDifference'] ?? 0,
                   ),
                   _discRow(
                     'Less: Cash Lease Payments',
                     liabRecon['cashPayments'] ?? 0,
                   ),
                   _discRow(
-                    'Less: Terminations Derecognized',
+                    'Less: Terminations Derecognised (Liability)',
                     liabRecon['terminationsDerecognized'] ?? 0,
                   ),
                   const Divider(),
@@ -1113,6 +1794,171 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
             ],
           ),
         ),
+        const SizedBox(height: 24),
+        // 3. Dedicated Separate Breakdown: Modifications, Terminations & Foreign Exchange (Ind AS 116 / Ind AS 21)
+        () {
+          final modSum =
+              (s['modificationsSummary'] as Map<String, dynamic>?) ?? {};
+          final termSum =
+              (s['terminationsSummary'] as Map<String, dynamic>?) ?? {};
+          final fxSum = (s['fxSummary'] as Map<String, dynamic>?) ?? {};
+          final modLiab =
+              (modSum['liabilityAdjustment'] as num?)?.toDouble() ??
+              ((liabRecon['modifications'] as num?)?.toDouble() ?? 0.0);
+          final modRou = (modSum['rouAdjustment'] as num?)?.toDouble() ?? 0.0;
+          final modGL =
+              (modSum['gainLossPnl'] as num?)?.toDouble() ??
+              ((s['totalGainLossOnModification'] as num?)?.toDouble() ?? 0.0);
+          final termLiab =
+              (termSum['liabilityDerecognized'] as num?)?.toDouble() ??
+              ((liabRecon['terminationsDerecognized'] as num?)?.toDouble() ??
+                  0.0);
+          final termRou =
+              (termSum['rouDerecognized'] as num?)?.toDouble() ?? 0.0;
+          final termPen = (termSum['penaltyPaid'] as num?)?.toDouble() ?? 0.0;
+          final termGL =
+              (termSum['gainLossPnl'] as num?)?.toDouble() ??
+              ((s['totalGainLossOnTermination'] as num?)?.toDouble() ?? 0.0);
+          final fxLiab =
+              (fxSum['liabilityFxDifference'] as num?)?.toDouble() ??
+              ((liabRecon['fxTranslationDifference'] as num?)?.toDouble() ??
+                  0.0);
+
+          return Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: const Color(0xFFE2E8F0)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Separate Event Impact Disclosures: Modifications, Terminations & FX Changes',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Ind AS 116.39–46 (Modifications & Terminations) and Ind AS 21 (Foreign Exchange Translation) presented separately.',
+                  style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+                ),
+                const SizedBox(height: 16),
+                ResponsiveGrid(
+                  desktopCols: 3,
+                  tabletCols: 1,
+                  mobileCols: 1,
+                  spacing: 16,
+                  runSpacing: 16,
+                  children: [
+                    // Card A: Modifications
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFFFBEB),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFFDE68A)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '1. Lease Modifications (Ind AS 116.39–46)',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13.5,
+                              color: Color(0xFF92400E),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          _discRow('Lease Liability Adj.', modLiab),
+                          _discRow('ROU Asset Adj.', modRou),
+                          const Divider(height: 14),
+                          _discRow(
+                            'Gain / (Loss) in P&L',
+                            modGL,
+                            isBold: true,
+                          ),
+                        ],
+                      ),
+                    ),
+                    // Card B: Terminations
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFFEF2F2),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFFCA5A5)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '2. Early Terminations (Ind AS 116.46(a))',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13.5,
+                              color: Color(0xFF991B1B),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          _discRow('Lease Liability Derec.', termLiab),
+                          _discRow('ROU Asset Derec.', termRou),
+                          if (termPen > 0)
+                            _discRow('Settlement Penalty', termPen),
+                          const Divider(height: 14),
+                          _discRow(
+                            termGL >= 0
+                                ? 'Gain on Termination (P&L)'
+                                : 'Loss on Termination (P&L)',
+                            termGL,
+                            isBold: true,
+                          ),
+                        ],
+                      ),
+                    ),
+                    // Card C: Foreign Exchange (Ind AS 21)
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFF0F9FF),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: const Color(0xFFBAE6FD)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '3. Foreign Exchange Impact (Ind AS 21)',
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13.5,
+                              color: Color(0xFF075985),
+                            ),
+                          ),
+                          const SizedBox(height: 10),
+                          _discRow('Lease Liability FX Diff.', fxLiab),
+                          _discRow('ROU Asset FX (Non-monetary)', 0),
+                          const Divider(height: 14),
+                          _discRow(
+                            'FX Gain / (Loss) in P&L',
+                            fxLiab,
+                            isBold: true,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          );
+        }(),
       ],
     );
   }
@@ -1297,6 +2143,9 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
   String _f(double v) {
     final absV = v.abs();
     final sign = v < 0 ? '-' : '';
+    if (_exactFigures) {
+      return '$sign${formatInr(absV, decimals: 2)}';
+    }
     if (absV >= 10000000) return '$sign${(absV / 10000000).toStringAsFixed(2)} Cr';
     if (absV >= 100000) return '$sign${(absV / 100000).toStringAsFixed(2)} L';
     return '$sign${formatInr(absV, decimals: 2)}';

@@ -1,7 +1,7 @@
 import Decimal from 'decimal.js';
 import { calculatePresentValue } from './leaseMath';
 import { AmortizationRow, generateAmortizationSchedule } from './amortization';
-import { addMonthsSafe, parseIsoDateUTC, formatIsoDateUTC } from '../helpers';
+import { addMonthsSafe, addDaysUTC, parseIsoDateUTC, formatIsoDateUTC } from '../helpers';
 
 export type ModificationType =
     | 'MODIFICATION_REVISED_IBR'     // Ind AS 116.45(c) / 41: Term change, rent mod, scope decrease
@@ -92,10 +92,11 @@ export function processLeaseModification(
     const lastFrozenDate = lastPeriodBeforeMod.date || new Date().toISOString().split('T')[0];
     const monthsPerPeriod = Math.max(1, Math.round(12 / (periodsPerYear || 12)));
     // For BEGINNING leases, Period k-1 is dated at the START of Period k-1, so Period k starts 1 period later.
-    // For END/MID/CUSTOM leases, Period k-1 is dated at the END of Period k-1, which IS the start of Period k.
+    // For END/MID/CUSTOM leases, Period k-1 is dated at the INCLUSIVE END of Period k-1 (e.g. 31-03-2026),
+    // so Period k starts the very next calendar day (e.g. 01-04-2026).
     const prospectiveBaseDate = paymentTiming === 'BEGINNING'
         ? formatIsoDateUTC(addMonthsSafe(parseIsoDateUTC(lastFrozenDate), monthsPerPeriod))
-        : lastFrozenDate;
+        : formatIsoDateUTC(addDaysUTC(parseIsoDateUTC(lastFrozenDate), 1));
 
     const journalEntries: JournalEntryLine[] = [];
 

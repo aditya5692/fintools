@@ -385,6 +385,12 @@ export function buildServer() {
             prepaidLeasePayments: effectivePrepaid,
             commencementDatePayment: initComputed.commencementDatePayment.toNumber(),
             status: body.status,
+            terminationDate: body.terminationDate,
+            terminationReason: body.terminationReason,
+            terminationGainLoss: body.terminationGainLoss,
+            periodStartDate: body.periodStartDate,
+            reportingDate: body.reportingDate,
+            taxRate: body.taxRate,
             modificationHistory: Array.isArray(body.modificationHistory) ? body.modificationHistory : [],
         });
 
@@ -673,8 +679,8 @@ export function buildServer() {
         }
 
         try {
-            const { reportingDate, leases } = parsedZod.data.body;
-            const buffer = await generatePortfolioExcel({ reportingDate, leases });
+            const { reportingDate, periodStartDate, taxRate, companyName, cinNumber, leases } = parsedZod.data.body;
+            const buffer = await generatePortfolioExcel({ reportingDate, periodStartDate, taxRate, companyName, cinNumber, leases });
             const outBuf = Buffer.from(buffer);
             reply.header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
             reply.header('Content-Disposition', 'attachment; filename="Portfolio_Lead_Sheet.xlsx"');

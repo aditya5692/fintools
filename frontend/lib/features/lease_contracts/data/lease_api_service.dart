@@ -247,13 +247,19 @@ class LeaseApiService {
     throw Exception('Bulk calculation error: ${response.body}');
   }
 
-  /// Download Excel workbook with live Ind AS 116 formulas & highlighted amendments
+  /// Download Excel workbook with live Ind AS 116 formulas, period disclosures & highlighted amendments/terminations
   static Future<void> downloadExcel(
     LeaseFormData data, {
     List<Map<String, dynamic>>? schedule,
     double? initialLiability,
     double? initialROU,
     String? status,
+    DateTime? terminationDate,
+    String? terminationReason,
+    double? terminationGainLoss,
+    String? periodStartDate,
+    String? reportingDate,
+    double? taxRate,
     List<Map<String, dynamic>>? modificationHistory,
   }) async {
     final uri = Uri.parse('$baseUrl/export');
@@ -263,6 +269,17 @@ class LeaseApiService {
       if (initialLiability != null) 'initialLiability': initialLiability,
       if (initialROU != null) 'initialROU': initialROU,
       if (status != null) 'status': status,
+      if (terminationDate != null)
+        'terminationDate': toIsoDateString(terminationDate),
+      if (terminationReason != null && terminationReason.isNotEmpty)
+        'terminationReason': terminationReason,
+      if (terminationGainLoss != null)
+        'terminationGainLoss': terminationGainLoss,
+      if (periodStartDate != null && periodStartDate.isNotEmpty)
+        'periodStartDate': periodStartDate,
+      if (reportingDate != null && reportingDate.isNotEmpty)
+        'reportingDate': reportingDate,
+      if (taxRate != null) 'taxRate': taxRate,
       if (modificationHistory != null && modificationHistory.isNotEmpty)
         'modificationHistory': modificationHistory,
     };
@@ -421,6 +438,9 @@ class LeaseApiService {
     String reportingDate,
     List<Map<String, dynamic>> leases, {
     String? periodStartDate,
+    double? taxRate,
+    String? companyName,
+    String? cinNumber,
   }) async {
     final uri = Uri.parse('$baseUrl/portfolio-export');
     final response = await http.post(
@@ -430,6 +450,10 @@ class LeaseApiService {
         'reportingDate': reportingDate,
         if (periodStartDate != null && periodStartDate.isNotEmpty)
           'periodStartDate': periodStartDate,
+        if (taxRate != null) 'taxRate': taxRate,
+        if (companyName != null && companyName.isNotEmpty)
+          'companyName': companyName,
+        if (cinNumber != null && cinNumber.isNotEmpty) 'cinNumber': cinNumber,
         'leases': leases,
       }),
     );

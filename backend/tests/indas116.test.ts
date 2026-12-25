@@ -69,8 +69,8 @@ test('1. Monthly Arrears (END) amortizes to exact 0.0000', () => {
     const pv = calculatePresentValue(cfs, 9, 12, 'END', 'ANNUALISED');
     const sched = generateAmortizationSchedule(pv, pv, cfs, 9, 12, '2024-04-01', 'END', 'ANNUALISED');
     assert.equal(sched.length, 36);
-    assert.equal(sched[0].date, '2024-05-01');
-    assert.equal(sched[35].date, '2027-04-01');
+    assert.equal(sched[0].date, '2024-04-30');
+    assert.equal(sched[35].date, '2027-03-31');
     assert.equal(sched[35].closingLiability.toNumber(), 0);
     assert.equal(sched[35].closingRou.toNumber(), 0);
 });
@@ -121,7 +121,8 @@ test('4. Quarterly 36-month lease builds 12 quarterly periods & Reporting/Maturi
 
     const pv = calculatePresentValue(cfs, 9, 4, 'END', 'ANNUALISED');
     const sched = generateAmortizationSchedule(pv, pv, cfs, 9, 4, '2024-04-01', 'END', 'ANNUALISED');
-    assert.equal(sched[11].date, '2027-04-01');
+    assert.equal(sched[0].date, '2024-06-30');
+    assert.equal(sched[11].date, '2027-03-31');
     assert.equal(sched[11].closingLiability.toNumber(), 0);
 
     const rep = generateReportingSnapshot('2025-04-01', [{
@@ -833,10 +834,11 @@ test('19. Complex Multi-Slab Advance Lease (01-04-2019 to 31-12-2027), Rent Holi
     assert.equal(body.summary.commencementDatePayment, 139475);
     assert.equal(body.schedule.length, 105);
 
-    // Period 1 (01-04-2019): advance payment capitalized directly into ROU
+    // Period 1 (01-04-2019): advance payment capitalized directly into ROU; Principal Repaid is 0 (never negative)
     assert.equal(body.schedule[0].date, '2019-04-01');
     assert.equal(body.schedule[0].payment, 139475);
-    assert.equal(body.schedule[0].principalReduction, -body.schedule[0].interest);
+    assert.equal(body.schedule[0].principalReduction, 0);
+    assert.ok(Math.abs(body.schedule[0].closingBalance - (body.schedule[0].openingBalance + body.schedule[0].interest)) < 0.01);
 
     // Period 31 (01-10-2021) = 139475, Period 32 (01-11-2021) = 160396
     assert.equal(body.schedule[30].date, '2021-10-01');
@@ -902,11 +904,13 @@ test('19. Complex Multi-Slab Advance Lease (01-04-2019 to 31-12-2027), Rent Holi
     const sched = wb.getWorksheet('Amortisation Schedule')!;
     assert.equal(sched.getCell('B2').value, '01-04-2019');
     assert.equal(sched.getCell('B106').value, '01-12-2027');
-    // Verify Period 1 Advance formula uses C2*Summary!$B$9 and F2 = -E2 (no Day-0 double deduction)
+    // Verify Period 1 Advance formula uses C2*Summary!$B$9, F2 = 0 (never negative principal), G2 = C2+E2
     const e2 = sched.getCell('E2').value as { formula: string; result: number };
-    const f2 = sched.getCell('F2').value as { formula: string; result: number };
+    const f2 = sched.getCell('F2').value;
+    const g2 = sched.getCell('G2').value as { formula: string; result: number };
     assert.ok(e2.formula.includes('C2*Summary!$B$9'));
-    assert.equal(f2.formula, '-E2');
+    assert.equal(f2, 0);
+    assert.equal(g2.formula, 'C2+E2');
 
     await app.close();
 });
@@ -983,15 +987,20 @@ test('20. 200+ Lease 2-Sheet Smart Excel Template -> Parse -> Bulk Calculate Rou
     const lead = pWb.getWorksheet('Lead Sheet')!;
     const cons = pWb.getWorksheet('Consolidated Schedule')!;
     const lease1Tab = pWb.worksheets[2];
-    // Lead Sheet Total Interest (K2) links to Lease 1 tab SUM(E2:E106)
-    const leadIntFormula = (lead.getCell('K2').value as any)?.formula as string;
-    assert.ok(leadIntFormula && leadIntFormula.includes('SUM(') && leadIntFormula.includes('!E2:E106'));
-    // Lease 1 Interest cell (E2) links back to Lead Sheet Effective Periodic Rate ($F$2)
-    const lease1IntFormula = (lease1Tab.getCell('E2').value as any)?.formula as string;
-    assert.ok(lease1IntFormula && lease1IntFormula.includes("'Lead Sheet'!$F$2"));
-    // Consolidated Schedule Interest cell (D2) links to Lease 1 tab (!E2)
-    const consIntFormula = (cons.getCell('D2').value as any)?.formula as string;
-    assert.ok(consIntFormula && consIntFormula.includes('!E2'));
+    const discTab = pWb.getWorksheet('Disclosures (Ind AS 116)')!;
+    // Lead Sheet Total Interest (L5) links to Lease 1 tab SUM(F11:F115)
+    const leadIntFormula = (lead.getCell('L5').value as any)?.formula as string;
+    assert.ok(leadIntFormula && leadIntFormula.includes('SUM(') && leadIntFormula.includes('!F11:F115'));
+    // Lease 1 Interest cell (F11) links back to Lead Sheet Effective Periodic Rate ($G$5)
+    const lease1IntFormula = (lease1Tab.getCell('F11').value as any)?.formula as string;
+    assert.ok(lease1IntFormula && lease1IntFormula.includes("'Lead Sheet'!$G$5"));
+    // Consolidated Schedule Interest cell (E6) links to Lease 1 tab (!F11)
+    const consIntFormula = (cons.getCell('E6').value as any)?.formula as string;
+    assert.ok(consIntFormula && consIntFormula.includes('!F11'));
+    // Disclosures sheet uses 3-column comparative layout (C = Cumulative, D = Beginning, E = Current Period)
+    assert.equal(discTab.getCell('C4').value, 'Cumulative Amount (INR)');
+    assert.equal(discTab.getCell('D4').value, 'Beginning Amount (INR)');
+    assert.equal(discTab.getCell('E4').value, 'Current Period Amount (INR)');
 
     await app.close();
 });
@@ -1096,6 +1105,373 @@ test('21. Forensic Audit Regressions: GL Advance Non-Double-Count, Modification 
     const lr = repRes.json().data.summary.liabilityReconciliation;
     const reconClose = lr.openingLiability + lr.additions + lr.interestAccretion - lr.cashPayments;
     assert.ok(Math.abs(reconClose - lr.closingLiability) <= 0.05);
+
+    await app.close();
+});
+
+test('22. END-of-Month Inclusive Period Dates (Apr-2025 -> 30-04-2025) & Zero Negative Principal on Rent-Free & Day-0 Advance Excel Workings', async () => {
+    const app = buildServer();
+
+    // Mumbai Central Warehouse: 01-04-2025, 36m, END, 2 rent-free months
+    const whRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/calculate',
+        payload: {
+            title: 'Mumbai Central Warehouse',
+            commencementDate: '01-04-2025',
+            leaseTermMonths: 36,
+            monthlyPayment: 250000,
+            initialDiscountRate: 9.25,
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'END',
+            rentFreePeriods: 2,
+            initialDirectCosts: 25000,
+            securityDeposit: 500000,
+            restorationCosts: 100000,
+        },
+    });
+    assert.equal(whRes.statusCode, 200);
+    const wh = whRes.json().data;
+
+    // 1. Inclusive month-end dates: Period 1 = 2025-04-30 (NOT 2025-05-01), Period 12 = 2026-03-31, Period 36 = 2028-03-31
+    assert.equal(wh.schedule[0].date, '2025-04-30');
+    assert.equal(wh.schedule[1].date, '2025-05-31');
+    assert.equal(wh.schedule[11].date, '2026-03-31');
+    assert.equal(wh.schedule[35].date, '2028-03-31');
+
+    // 2. Zero negative principal across the entire schedule (rent-free Months 1-2 have Principal = 0 and Closing = Opening + Interest)
+    assert.ok(wh.schedule.every((r: any) => r.principalReduction >= 0), 'No negative principal allowed');
+    assert.equal(wh.schedule[0].principalReduction, 0);
+    assert.equal(wh.schedule[1].principalReduction, 0);
+    assert.ok(Math.abs(wh.schedule[0].closingBalance - (wh.schedule[0].openingBalance + wh.schedule[0].interest)) < 0.01);
+    assert.equal(wh.schedule[35].closingBalance, 0);
+    assert.equal(wh.schedule[35].closingRou, 0);
+
+    // 3. Portfolio Excel Export: check formulas on Lease Tab & Consolidated Schedule
+    const portRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/portfolio-export',
+        payload: {
+            reportingDate: '2026-03-31',
+            periodStartDate: '2025-04-01',
+            leases: [
+                {
+                    id: 'LSE-WH-1',
+                    title: 'Mumbai Central Warehouse',
+                    scope: 'PROPERTY',
+                    commencementDate: '2025-04-01',
+                    paymentFrequency: 'MONTHLY',
+                    paymentTiming: 'END',
+                    ibrType: 'ANNUALISED',
+                    termMonths: 36,
+                    monthlyPayment: 250000,
+                    discountRate: 9.25,
+                    initialLiability: wh.summary.initialLiability,
+                    initialROU: wh.summary.initialROU,
+                    schedule: wh.schedule,
+                },
+            ],
+        },
+    });
+    assert.equal(portRes.statusCode, 200);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(portRes.rawPayload as any);
+    const whTab = wb.worksheets[2];
+    // Period 1 date is 30-04-2025, Principal Repaid uses MAX(0,E11-F11) with result 0, Closing Liab uses D11+F11-E11
+    assert.equal(whTab.getCell('C11').value, '30-04-2025');
+    assert.equal(whTab.getCell('C22').value, '31-03-2026');
+    const g11 = whTab.getCell('G11').value as { formula: string; result: number };
+    const h11 = whTab.getCell('H11').value as { formula: string; result: number };
+    assert.equal(g11.formula, 'MAX(0,E11-F11)');
+    assert.equal(g11.result ?? 0, 0);
+    assert.equal(h11.formula, 'D11+F11-E11');
+    assert.ok(Math.abs(h11.result - (wh.schedule[0].openingBalance + wh.schedule[0].interest)) < 0.05);
+
+    // Consolidated Schedule Month 1 is Apr-2025 (not May-2025!) and Closing Liab links to Lease tab H11
+    const cons = wb.getWorksheet('Consolidated Schedule')!;
+    assert.equal(cons.getCell('B6').value, 'Apr-2025');
+    const consClose = cons.getCell('G6').value as { formula: string; result: number };
+    assert.ok(consClose.formula.includes('!H11'));
+
+    // Disclosures sheet ROU & Liability Recon Checks = 0.00 across Cumulative & Current Period
+    const disc = wb.getWorksheet('Disclosures (Ind AS 116)')!;
+    let foundRouCheck = false;
+    let foundLiabCheck = false;
+    disc.eachRow(row => {
+        const lbl = String(row.getCell(2).value || '');
+        if (lbl.includes('ROU Reconciliation Check')) {
+            foundRouCheck = true;
+            assert.ok(Math.abs(((row.getCell(3).value as any)?.result ?? 0)) < 0.05);
+            assert.ok(Math.abs(((row.getCell(5).value as any)?.result ?? 0)) < 0.05);
+        }
+        if (lbl.includes('Liability Reconciliation Check')) {
+            foundLiabCheck = true;
+            assert.ok(Math.abs(((row.getCell(3).value as any)?.result ?? 0)) < 0.05);
+            assert.ok(Math.abs(((row.getCell(5).value as any)?.result ?? 0)) < 0.05);
+        }
+    });
+    assert.ok(foundRouCheck && foundLiabCheck);
+
+    await app.close();
+});
+
+test('23. 100% Parity Between Disclosures & Reports API and Excel Disclosures Pack (All 12 Sections, All 3 Columns)', async () => {
+    const app = buildServer();
+
+    // 1. Multi-Slab Office (BEGINNING, Day-0 Advance, terminated early on 2026-11-01)
+    const offCalc = (await app.inject({
+        method: 'POST',
+        url: '/api/leases/calculate',
+        payload: {
+            title: 'Multi-Slab Office (2019-2027)',
+            commencementDate: '01-04-2019',
+            endDate: '31-12-2027',
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'BEGINNING',
+            initialDiscountRate: 8,
+            rentSlabs: [
+                { fromDate: '01-04-2019', toDate: '31-10-2021', amount: 139475 },
+                { fromDate: '01-11-2021', toDate: '31-10-2023', amount: 160396 },
+                { fromDate: '01-11-2023', toDate: '31-10-2025', amount: 184456 },
+                { fromDate: '01-11-2025', toDate: '31-12-2027', amount: 212124 },
+            ],
+        },
+    })).json().data;
+    const keptOff = offCalc.schedule.filter((r: any) => r.date <= '2026-10-31');
+    const lastKept = keptOff[keptOff.length - 1];
+    const termGL = Number((lastKept.closingBalance - lastKept.closingRou).toFixed(2));
+    const offTerminatedSchedule = [
+        ...keptOff,
+        {
+            period: keptOff.length + 1,
+            date: '2026-11-01',
+            openingBalance: lastKept.closingBalance,
+            payment: 0,
+            interest: 0,
+            principalReduction: lastKept.closingBalance,
+            closingBalance: 0,
+            openingRou: lastKept.closingRou,
+            depreciation: 0,
+            closingRou: 0,
+            isTerminationRow: true,
+        },
+    ];
+
+    // 2. Mumbai Central Warehouse (END, 2 rent-free months)
+    const whCalc = (await app.inject({
+        method: 'POST',
+        url: '/api/leases/calculate',
+        payload: {
+            title: 'Mumbai Central Warehouse',
+            commencementDate: '01-04-2025',
+            leaseTermMonths: 36,
+            monthlyPayment: 250000,
+            initialDiscountRate: 9.25,
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'END',
+            rentFreePeriods: 2,
+        },
+    })).json().data;
+
+    // 3. Exempt Short-Term Equipment Lease (10 months)
+    const exCalc = (await app.inject({
+        method: 'POST',
+        url: '/api/leases/calculate',
+        payload: {
+            title: 'Short-Term Generator',
+            commencementDate: '01-05-2026',
+            leaseTermMonths: 10,
+            monthlyPayment: 30000,
+            initialDiscountRate: 9,
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'END',
+            applyShortTermExemption: true,
+        },
+    })).json().data;
+
+    // 4. Future Uncommenced Vehicle Lease (commences 2027-06-01)
+    const futCalc = (await app.inject({
+        method: 'POST',
+        url: '/api/leases/calculate',
+        payload: {
+            title: 'Future EV Fleet',
+            commencementDate: '01-06-2027',
+            leaseTermMonths: 24,
+            monthlyPayment: 80000,
+            initialDiscountRate: 10,
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'END',
+        },
+    })).json().data;
+
+    const leasesPayload = [
+        {
+            id: 'LSE-OFF-1',
+            title: 'Multi-Slab Office (2019-2027)',
+            scope: 'PROPERTY',
+            status: 'TERMINATED',
+            commencementDate: '2019-04-01',
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'BEGINNING',
+            ibrType: 'ANNUALISED',
+            termMonths: 105,
+            monthlyPayment: 139475,
+            discountRate: 8,
+            initialLiability: offCalc.summary.initialLiability,
+            initialROU: offCalc.summary.initialROU,
+            terminationDate: '2026-11-01',
+            terminationGainLoss: termGL,
+            schedule: offTerminatedSchedule,
+        },
+        {
+            id: 'LSE-WH-2',
+            title: 'Mumbai Central Warehouse',
+            scope: 'PROPERTY',
+            status: 'ACTIVE',
+            commencementDate: '2025-04-01',
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'END',
+            ibrType: 'ANNUALISED',
+            termMonths: 36,
+            monthlyPayment: 250000,
+            discountRate: 9.25,
+            initialLiability: whCalc.summary.initialLiability,
+            initialROU: whCalc.summary.initialROU,
+            schedule: whCalc.schedule,
+        },
+        {
+            id: 'LSE-EX-3',
+            title: 'Short-Term Generator',
+            scope: 'EQUIPMENT',
+            status: 'ACTIVE',
+            commencementDate: '2026-05-01',
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'END',
+            ibrType: 'ANNUALISED',
+            termMonths: 10,
+            monthlyPayment: 30000,
+            discountRate: 9,
+            initialLiability: 0,
+            initialROU: 0,
+            isExempt: true,
+            exemptionType: 'SHORT_TERM',
+            schedule: exCalc.schedule,
+        },
+        {
+            id: 'LSE-FUT-4',
+            title: 'Future EV Fleet',
+            scope: 'VEHICLE',
+            status: 'ACTIVE',
+            commencementDate: '2027-06-01',
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'END',
+            ibrType: 'ANNUALISED',
+            termMonths: 24,
+            monthlyPayment: 80000,
+            discountRate: 10,
+            initialLiability: futCalc.summary.initialLiability,
+            initialROU: futCalc.summary.initialROU,
+            schedule: futCalc.schedule,
+        },
+        {
+            id: 'LSE-DRF-5',
+            title: 'Ignored Draft Lease',
+            scope: 'OTHER',
+            status: 'DRAFT',
+            commencementDate: '2025-04-01',
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'END',
+            termMonths: 24,
+            monthlyPayment: 50000,
+            discountRate: 9,
+            initialLiability: 1000000,
+            initialROU: 1000000,
+            schedule: [],
+        },
+    ];
+
+    const repRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/reporting',
+        payload: {
+            periodStartDate: '2026-04-01',
+            reportingDate: '2026-12-31',
+            taxRate: 25,
+            leases: leasesPayload,
+        },
+    });
+    assert.equal(repRes.statusCode, 200);
+    const repData = repRes.json().data;
+    const repCur = repData.summary;
+    const repCum = repCur.comparative.cumulative;
+    const repBeg = repCur.comparative.beginning;
+
+    const expRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/portfolio-export',
+        payload: {
+            periodStartDate: '2026-04-01',
+            reportingDate: '2026-12-31',
+            taxRate: 25,
+            leases: leasesPayload,
+        },
+    });
+    assert.equal(expRes.statusCode, 200);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(expRes.rawPayload as any);
+    const disc = wb.getWorksheet('Disclosures (Ind AS 116)')!;
+
+    const numVal = (cellVal: any): number => {
+        if (cellVal == null) return 0;
+        if (typeof cellVal === 'number') return cellVal;
+        if (typeof cellVal === 'object' && 'formula' in cellVal) return Number(cellVal.result ?? 0);
+        return Number(cellVal) || 0;
+    };
+    const rowByLabel = new Map<string, ExcelJS.Row>();
+    disc.eachRow(row => {
+        const lbl = String(row.getCell(2).value || '').trim();
+        if (lbl && !rowByLabel.has(lbl)) rowByLabel.set(lbl, row);
+    });
+
+    const assertParity = (label: string, expectedCum: number, expectedBeg: number, expectedCur: number) => {
+        const row = rowByLabel.get(label);
+        assert.ok(row, `Missing disclosure row in Excel: "${label}"`);
+        const gotCum = numVal(row.getCell(3).value);
+        const gotBeg = numVal(row.getCell(4).value);
+        const gotCur = numVal(row.getCell(5).value);
+        assert.ok(Math.abs(gotCum - expectedCum) <= 0.02, `${label} Cumulative mismatch: Excel=${gotCum} vs Reporting=${expectedCum}`);
+        assert.ok(Math.abs(gotBeg - expectedBeg) <= 0.02, `${label} Beginning mismatch: Excel=${gotBeg} vs Reporting=${expectedBeg}`);
+        assert.ok(Math.abs(gotCur - expectedCur) <= 0.02, `${label} Current Period mismatch: Excel=${gotCur} vs Reporting=${expectedCur}`);
+    };
+
+    // Verify exact parity across ALL statutory sections
+    assertParity('Right-of-Use (ROU) Assets — Carrying Amount', repCum.totalClosingROU, repBeg.totalClosingROU, repCum.totalClosingROU - repBeg.totalClosingROU);
+    assertParity('Total Lease Liabilities — Carrying Amount', repCum.totalClosingLiability, repBeg.totalClosingLiability, repCum.totalClosingLiability - repBeg.totalClosingLiability);
+    assertParity('Current Lease Liabilities (Due within 12 months)', repCum.totalCurrentLeaseLiability, repBeg.totalCurrentLeaseLiability, repCum.totalCurrentLeaseLiability - repBeg.totalCurrentLeaseLiability);
+    assertParity('Non-Current Lease Liabilities (Due after 12 months)', repCum.totalNonCurrentLeaseLiability, repBeg.totalNonCurrentLeaseLiability, repCum.totalNonCurrentLeaseLiability - repBeg.totalNonCurrentLeaseLiability);
+    assertParity('Interest Expense on Lease Liabilities', repCum.totalInterestForPeriod, repBeg.totalInterestForPeriod, repCur.totalInterestForPeriod);
+    assertParity('Depreciation Expense on Right-of-Use Assets', repCum.totalDepreciationForPeriod, repBeg.totalDepreciationForPeriod, repCur.totalDepreciationForPeriod);
+    assertParity('Expense relating to Short-Term Leases', repCum.totalShortTermLeaseExpense, repBeg.totalShortTermLeaseExpense, repCur.totalShortTermLeaseExpense);
+    assertParity('Gain / (Loss) on Early Lease Termination', repCum.totalGainLossOnTermination, repBeg.totalGainLossOnTermination, repCur.totalGainLossOnTermination);
+    assertParity('Total Cash Outflow for Leases (Ind AS 116.53(g))', repCum.cashFlowDisclosure.totalCashOutflowForLeases, repBeg.cashFlowDisclosure.totalCashOutflowForLeases, repCur.cashFlowDisclosure.totalCashOutflowForLeases);
+    assertParity('Principal Paid — Financing Activities (Ind AS 7)', repCum.cashFlowDisclosure.principalPaidFinancing, repBeg.cashFlowDisclosure.principalPaidFinancing, repCur.cashFlowDisclosure.principalPaidFinancing);
+    assertParity('Total Undiscounted Lease Payments', repCum.totalMaturityAnalysis.totalUndiscountedLeasePayments, repBeg.totalMaturityAnalysis.totalUndiscountedLeasePayments, repCum.totalMaturityAnalysis.totalUndiscountedLeasePayments - repBeg.totalMaturityAnalysis.totalUndiscountedLeasePayments);
+    assertParity('Less: Future Finance Charges', repCum.totalMaturityAnalysis.lessFutureFinanceCharges, repBeg.totalMaturityAnalysis.lessFutureFinanceCharges, repCum.totalMaturityAnalysis.lessFutureFinanceCharges - repBeg.totalMaturityAnalysis.lessFutureFinanceCharges);
+    assertParity('Undiscounted Future Payments — Leases Not Yet Commenced', repCum.totalUncommencedLeaseCommitments, repBeg.totalUncommencedLeaseCommitments, repCum.totalUncommencedLeaseCommitments - repBeg.totalUncommencedLeaseCommitments);
+    assertParity('Gross Deferred Tax Asset (Closing Liab × Tax Rate)', repCum.totalDeferredTaxAsset, repBeg.totalDeferredTaxAsset, repCum.totalDeferredTaxAsset - repBeg.totalDeferredTaxAsset);
+    assertParity('Gross Deferred Tax Liability (Closing ROU × Tax Rate)', repCum.totalDeferredTaxLiability, repBeg.totalDeferredTaxLiability, repCum.totalDeferredTaxLiability - repBeg.totalDeferredTaxLiability);
+    assertParity('Net Temporary Timing Difference (Closing Liab − Closing ROU)', repCum.totalTemporaryTimingDifference, repBeg.totalTemporaryTimingDifference, repCum.totalTemporaryTimingDifference - repBeg.totalTemporaryTimingDifference);
+
+    // Verify Weighted Averages, Asset Class Roll-Forward, Lease-wise Breakdown, and 0.00 Reconciliation Checks
+    assert.ok(rowByLabel.has('Weighted Average Remaining Lease Term (Years)'));
+    assert.ok(rowByLabel.has('Weighted Average Discount Rate / IBR (% p.a.)'));
+    assert.ok(rowByLabel.has('8. ROU Asset Roll-Forward by Asset Class (Current Period — Ind AS 116.53 / Schedule III)'));
+    assert.ok(rowByLabel.has('9. Lease-wise Period Breakdown (Current Period)'));
+    assert.ok(rowByLabel.has('TOTAL ROU BY ASSET CLASS'));
+    assert.ok(rowByLabel.has('TOTAL PORTFOLIO'));
+
+    assertParity('ROU Reconciliation Check (vs. Balance Sheet)', 0, 0, 0);
+    assertParity('Liability Reconciliation Check (vs. Balance Sheet)', 0, 0, 0);
 
     await app.close();
 });
