@@ -72,6 +72,10 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
     final user = ref.watch(userProfileProvider);
     final fyStartMonth = _fyStartMonth(user.financialYearStart);
 
+    // Prune stale deleted lease IDs so counts never show "3 of 2 selected"
+    final validIds = contracts.map((c) => c.id).toSet();
+    _selectedLeases.removeWhere((id, _) => !validIds.contains(id));
+
     // Auto-select the first contract if none are selected yet so the schedule
     // displays immediately instead of showing an empty screen.
     final hadAnySelected = _selectedLeases.values.any((v) => v);
@@ -378,18 +382,92 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
     );
   }
 
+  bool _isContractExempt(LeaseContractModel c) {
+    return c.isExempt ||
+        c.exemptionType == 'SHORT_TERM' ||
+        c.exemptionType == 'LOW_VALUE' ||
+        (c.initialLiability == 0 &&
+            c.initialROU == 0 &&
+            c.schedule.any((r) => r['isExemptExpense'] == true));
+  }
+
   Widget _buildSummaryCards(
     List<LeaseContractModel> selectedContracts,
     String activeFy,
     int fyStartMonth,
   ) {
+    final isFiltered = activeFy != 'ALL';
+    final scopeSuffix = isFiltered ? ' ($activeFy)' : ' (All Years)';
+
+    // Dedicated Exempt Straight-Line KPIs when only exempt lease(s) are selected
+    if (selectedContracts.every(_isContractExempt)) {
+      double totalCashOutflow = 0;
+      double totalSlExpense = 0;
+      for (final c in selectedContracts) {
+        final rows = !isFiltered
+            ? c.schedule
+            : c.schedule.where((r) {
+                final d = r['date']?.toString();
+                if (d == null || d.length < 7) return false;
+                return _fyForMonthKey(d.substring(0, 7), fyStartMonth) == activeFy;
+              }).toList();
+        final fullTotalPay = c.schedule.fold<double>(
+          0,
+          (s, r) => s + ((r['payment'] as num?) ?? 0).toDouble(),
+        );
+        final defaultSl =
+            c.schedule.isNotEmpty ? fullTotalPay / c.schedule.length : 0.0;
+        for (final r in rows) {
+          totalCashOutflow += ((r['payment'] as num?) ?? 0).toDouble();
+          totalSlExpense +=
+              ((r['straightLineExpense'] as num?)?.toDouble()) ?? defaultSl;
+        }
+      }
+      final exLabel = selectedContracts.length == 1
+          ? (selectedContracts.first.exemptionType == 'LOW_VALUE'
+                ? 'Low-Value Asset'
+                : 'Short-Term (≤12m)')
+          : '${selectedContracts.length} Exempt Leases';
+      return ResponsiveGrid(
+        desktopCols: 4,
+        tabletCols: 2,
+        mobileCols: 1,
+        children: [
+          _kpi(
+            'Exemption Classification',
+            exLabel,
+            Icons.verified_outlined,
+            const Color(0xFF7C3AED),
+          ),
+          _kpi(
+            'Cash Rent Paid$scopeSuffix',
+            '₹${_fmt(totalCashOutflow)}',
+            Icons.payments_outlined,
+            const Color(0xFF2563EB),
+          ),
+          _kpi(
+            'Straight-Line Expense$scopeSuffix',
+            '₹${_fmt(totalSlExpense)}',
+            Icons.receipt_long,
+            const Color(0xFF7C3AED),
+          ),
+          _kpi(
+            'On-Balance-Sheet Impact',
+            '₹0.00 (Off-BS)',
+            Icons.account_balance,
+            const Color(0xFF10B981),
+          ),
+        ],
+      );
+    }
+
     double totalOpeningLiability = 0;
     double totalOpeningROU = 0;
     double totalInterest = 0;
     double totalDepreciation = 0;
-    final isFiltered = activeFy != 'ALL';
 
     for (var c in selectedContracts) {
+      if (_isContractExempt(c)) continue;
       if (!isFiltered) {
         totalOpeningLiability += c.initialLiability;
         totalOpeningROU += c.initialROU;
@@ -423,8 +501,6 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
         }
       }
     }
-
-    final scopeSuffix = isFiltered ? ' ($activeFy)' : ' (All Years)';
 
     return ResponsiveGrid(
       desktopCols: 4,
@@ -509,11 +585,151 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
     );
   }
 
+  Widget _buildExemptScheduleTable(
+    LeaseContractModel c,
+    String activeFy,
+    int fyStartMonth,
+  ) {
+    final totalCash = c.schedule.fold<double>(
+      0,
+      (s, r) => s + ((r['payment'] as num?) ?? 0).toDouble(),
+    );
+    final slPerPeriod = c.schedule.isNotEmpty ? totalCash / c.schedule.length : 0.0;
+    final exLabel = c.exemptionType == 'LOW_VALUE'
+        ? 'Low-Value Asset Exemption (Ind AS 116.5(b))'
+        : 'Short-Term Lease Exemption (Ind AS 116.5(a))';
+
+    double cumulativeDiff = 0.0;
+    final rows = <DataRow>[];
+    for (var idx = 0; idx < c.schedule.length; idx++) {
+      final row = c.schedule[idx];
+      final periodNum = ((row['period'] as num?)?.toInt()) ?? (idx + 1);
+      final cashPay = ((row['payment'] as num?) ?? 0).toDouble();
+      final slExp = ((row['straightLineExpense'] as num?)?.toDouble()) ?? slPerPeriod;
+      cumulativeDiff += (cashPay - slExp);
+
+      if (activeFy != 'ALL') {
+        final rawD = row['date']?.toString();
+        if (rawD == null ||
+            rawD.length < 7 ||
+            _fyForMonthKey(rawD.substring(0, 7), fyStartMonth) != activeFy) {
+          continue;
+        }
+      }
+
+      final dateLabel = row['date'] != null
+          ? '${formatDateStrDdMmYyyy(row['date'])} (P$periodNum)'
+          : 'Period $periodNum';
+
+      rows.add(
+        DataRow(
+          cells: [
+            DataCell(Text(dateLabel, style: const TextStyle(fontWeight: FontWeight.w600))),
+            DataCell(
+              Text(
+                '₹${_fmt(cashPay)}',
+                style: const TextStyle(color: Color(0xFF2563EB), fontWeight: FontWeight.w500),
+              ),
+            ),
+            DataCell(
+              Text(
+                '₹${_fmt(slExp)}',
+                style: const TextStyle(color: Color(0xFF7C3AED), fontWeight: FontWeight.w600),
+              ),
+            ),
+            DataCell(
+              Text(
+                cumulativeDiff.abs() < 0.01 ? '₹0.00' : _signedAmt(cumulativeDiff),
+                style: TextStyle(
+                  color: cumulativeDiff.abs() < 0.01
+                      ? const Color(0xFF10B981)
+                      : const Color(0xFF334155),
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            DataCell(
+              Text(
+                cashPay == 0 ? 'Rent-Free / Accrued' : 'Straight-Line Lease Expense',
+                style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFFDDD6FE)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: const BoxDecoration(
+              color: Color(0xFFF5F3FF),
+              borderRadius: BorderRadius.vertical(top: Radius.circular(11)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.verified_outlined, color: Color(0xFF7C3AED), size: 20),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${c.title} — $exLabel',
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 14.5,
+                          color: Color(0xFF4C1D95),
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      const Text(
+                        'Off-balance-sheet recognition exemption applied per Ind AS 116.5–6. Lease payments are recognised as a straight-line expense over the lease term (no ROU Asset or Lease Liability).',
+                        style: TextStyle(fontSize: 12, color: Color(0xFF6D28D9)),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: DataTable(
+              headingRowColor: WidgetStateProperty.all(const Color(0xFFFAF5FF)),
+              columns: const [
+                DataColumn(label: Text('Date / Period')),
+                DataColumn(label: Text('Cash Rent Paid')),
+                DataColumn(label: Text('Straight-Line Expense (P&L)')),
+                DataColumn(label: Text('Prepaid / (Accrued) Rent')),
+                DataColumn(label: Text('Treatment')),
+              ],
+              rows: rows,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildScheduleTable(
     LeaseContractModel c,
     String activeFy,
     int fyStartMonth,
   ) {
+    if (_isContractExempt(c)) {
+      return _buildExemptScheduleTable(c, activeFy, fyStartMonth);
+    }
     final modByPeriod = <int, LeaseModificationRecord>{};
     for (final m in c.modificationHistory) {
       modByPeriod[m.effectivePeriod] = m;
@@ -1288,6 +1504,25 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
     List<LeaseContractModel> contracts,
     int fyStartMonth,
   ) {
+    final exemptContracts = contracts.where(_isContractExempt).toList();
+    final onBsContracts = contracts.where((c) => !_isContractExempt(c)).toList();
+
+    if (onBsContracts.isEmpty) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(20),
+        decoration: BoxDecoration(
+          color: const Color(0xFFF5F3FF),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: const Color(0xFFDDD6FE)),
+        ),
+        child: Text(
+          'All ${exemptContracts.length} selected lease(s) are Short-Term / Low-Value Exempt under Ind AS 116.5–6 (off-balance-sheet straight-line expense). Select an individual exempt lease to view its straight-line expense schedule, or open Disclosures & Reports to see aggregated Ind AS 116.53(c)–(d) expense.',
+          style: const TextStyle(color: Color(0xFF5B21B6), fontSize: 13),
+        ),
+      );
+    }
+
     // Aggregate data by Calendar Month (YYYY-MM) while separating amendment
     // remeasurements and early termination derecognitions cleanly into dedicated columns.
     final Map<String, Map<String, double>> agg = {};
@@ -1303,11 +1538,14 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
     double totalPortTermPenalty = 0.0;
     double totalPortTermGL = 0.0;
 
-    for (final c in contracts) {
+    for (final c in onBsContracts) {
       final modByPeriod = <int, LeaseModificationRecord>{};
       for (final m in c.modificationHistory) {
         modByPeriod[m.effectivePeriod] = m;
       }
+      // Track prior active row closing in the same calendar month to avoid
+      // double-counting Opening/Closing when a lease terminates mid-month
+      final Map<String, Map<String, double>> sameMonthPrev = {};
 
       for (int i = 0; i < c.schedule.length; i++) {
         final row = c.schedule[i];
@@ -1404,20 +1642,42 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
         final carryRou = isModPoint ? prevClosingRou : revisedOpenRou;
 
         final periodData = agg[bucketKey]!;
-        activeLeasesByMonth
-            .putIfAbsent(bucketKey, () => [])
-            .add(isTermRow ? '${c.title} (Terminated)' : c.title);
-        periodData['carryOpeningLiab'] =
-            periodData['carryOpeningLiab']! + carryLiab;
-        periodData['liabRemeas'] = periodData['liabRemeas']! + liabAdj;
-        periodData['revisedOpeningLiab'] =
-            periodData['revisedOpeningLiab']! + revisedOpenLiab;
-        periodData['closingBalance'] =
-            periodData['closingBalance']! + closingLiab;
-        periodData['carryOpeningRou'] =
-            periodData['carryOpeningRou']! + carryRou;
-        periodData['rouRemeas'] = periodData['rouRemeas']! + rouAdj;
-        periodData['closingRou'] = periodData['closingRou']! + closingRou;
+        final priorInSameMonth = sameMonthPrev[bucketKey];
+        if (isTermRow && priorInSameMonth != null) {
+          // Same-month termination: keep the regular row's Opening, replace Closing with 0
+          periodData['closingBalance'] =
+              periodData['closingBalance']! - priorInSameMonth['closingBalance']! + closingLiab;
+          periodData['closingRou'] =
+              periodData['closingRou']! - priorInSameMonth['closingRou']! + closingRou;
+          final list = activeLeasesByMonth.putIfAbsent(bucketKey, () => []);
+          final idxPrev = list.indexOf(c.title);
+          if (idxPrev >= 0) {
+            list[idxPrev] = '${c.title} (Terminated)';
+          } else {
+            list.add('${c.title} (Terminated)');
+          }
+        } else {
+          activeLeasesByMonth
+              .putIfAbsent(bucketKey, () => [])
+              .add(isTermRow ? '${c.title} (Terminated)' : c.title);
+          periodData['carryOpeningLiab'] =
+              periodData['carryOpeningLiab']! + carryLiab;
+          periodData['liabRemeas'] = periodData['liabRemeas']! + liabAdj;
+          periodData['revisedOpeningLiab'] =
+              periodData['revisedOpeningLiab']! + revisedOpenLiab;
+          periodData['closingBalance'] =
+              periodData['closingBalance']! + closingLiab;
+          periodData['carryOpeningRou'] =
+              periodData['carryOpeningRou']! + carryRou;
+          periodData['rouRemeas'] = periodData['rouRemeas']! + rouAdj;
+          periodData['closingRou'] = periodData['closingRou']! + closingRou;
+          if (!isTermRow) {
+            sameMonthPrev[bucketKey] = {
+              'closingBalance': closingLiab,
+              'closingRou': closingRou,
+            };
+          }
+        }
 
         if (isTermRow) {
           hasAnyPortfolioTerm = true;
@@ -1516,7 +1776,7 @@ class _AmortisationPageState extends ConsumerState<AmortisationPage> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      '${contracts.length} Leases Selected  •  Showing ${displayedKeys.length} of ${sortedKeys.length} months (${displayedKeys.isNotEmpty ? '${_formatMonthKey(displayedKeys.first)} → ${_formatMonthKey(displayedKeys.last)}' : 'None'})',
+                      '${onBsContracts.length} On-BS Lease(s)${exemptContracts.isNotEmpty ? ' (${exemptContracts.length} Exempt Excluded per Ind AS 116.5)' : ''}  •  Showing ${displayedKeys.length} of ${sortedKeys.length} months (${displayedKeys.isNotEmpty ? '${_formatMonthKey(displayedKeys.first)} → ${_formatMonthKey(displayedKeys.last)}' : 'None'})',
                       style: const TextStyle(
                         color: Color(0xFF64748B),
                         fontSize: 12.5,

@@ -1,6 +1,9 @@
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+
+import '../../main.dart';
 
 import '../../features/lease_contracts/presentation/pages/lease_contracts_page.dart';
 import '../../features/lease_amortisation/presentation/pages/amortisation_page.dart';
@@ -10,12 +13,16 @@ import '../../features/advanced_leases/presentation/pages/advanced_leases_page.d
 import '../../features/auth/presentation/pages/login_page.dart';
 import '../../features/dashboard/presentation/pages/dashboard_page.dart';
 import '../../features/dashboard/presentation/pages/admin_page.dart';
+import '../../features/website/presentation/pages/about_page.dart';
+import '../../features/website/presentation/pages/contact_page.dart';
 import '../../features/website/presentation/pages/landing_page.dart';
 import '../../features/website/presentation/pages/pricing_page.dart';
-import '../../features/website/presentation/pages/about_page.dart';
+import '../../features/website/presentation/pages/privacy_page.dart';
+import '../../features/website/presentation/pages/terms_page.dart';
 import '../../features/subscription/presentation/pages/subscription_page.dart';
 import '../../features/users/presentation/pages/user_management_page.dart';
 import '../../features/settings/presentation/pages/settings_page.dart';
+import '../../features/auth/domain/user_profile.dart';
 import '../../features/auth/providers/auth_provider.dart';
 import '../widgets/shell_layout.dart';
 
@@ -36,6 +43,7 @@ final appRouterProvider = Provider<GoRouter>((ref) {
 
   ref.listen(authStateChangesProvider, (_, _) => refreshNotifier.refresh());
   ref.listen(isMockLoggedInProvider, (_, _) => refreshNotifier.refresh());
+  ref.listen(authProfileProvider, (_, _) => refreshNotifier.refresh());
   ref.onDispose(refreshNotifier.dispose);
 
   return GoRouter(
@@ -45,32 +53,74 @@ final appRouterProvider = Provider<GoRouter>((ref) {
     redirect: (context, state) {
       final authState = ref.read(authStateChangesProvider);
       final isMock = ref.read(isMockLoggedInProvider);
-      final isLoggedIn = authState.valueOrNull != null || isMock;
+      final hasSyncFirebaseUser =
+          isFirebaseConfigured && FirebaseAuth.instance.currentUser != null;
+      final isLoggedIn =
+          authState.valueOrNull != null || hasSyncFirebaseUser || isMock;
       final isLoggingIn = state.matchedLocation == '/login';
       final isPublic =
           state.matchedLocation == '/' ||
           state.matchedLocation == '/pricing' ||
-          state.matchedLocation == '/about';
+          state.matchedLocation == '/about' ||
+          state.matchedLocation == '/terms' ||
+          state.matchedLocation == '/privacy' ||
+          state.matchedLocation == '/contact';
 
       if (!isMock && authState.isLoading) return null;
 
       if (!isLoggedIn && !isPublic && !isLoggingIn) {
-        return '/login';
+        final next = Uri.encodeComponent(state.uri.toString());
+        return '/login?next=$next';
       }
 
       if (isLoggedIn && (isLoggingIn || state.matchedLocation == '/')) {
+        final nextParam = state.uri.queryParameters['next'];
+        if (nextParam != null &&
+            nextParam.startsWith('/') &&
+            !nextParam.startsWith('/login')) {
+          return nextParam;
+        }
         return '/dashboard';
+      }
+
+      // RBAC route guards for sensitive administration panels
+      final profile = ref.read(authProfileProvider).valueOrNull;
+      if (isLoggedIn && profile != null) {
+        if (state.matchedLocation == '/admin' &&
+            profile.role != Role.superAdmin) {
+          return '/dashboard';
+        }
+        if ((state.matchedLocation == '/users' ||
+                state.matchedLocation == '/subscription') &&
+            profile.role != Role.superAdmin &&
+            profile.role != Role.userAdmin) {
+          return '/dashboard';
+        }
       }
 
       return null;
     },
     routes: [
-      GoRoute(path: '/', builder: (context, state) => const LandingPage()),
+      GoRoute(
+        path: '/',
+        builder: (context, state) => LandingPage(
+          initialSection: state.uri.queryParameters['section'],
+        ),
+      ),
       GoRoute(
         path: '/pricing',
         builder: (context, state) => const PricingPage(),
       ),
       GoRoute(path: '/about', builder: (context, state) => const AboutPage()),
+      GoRoute(path: '/terms', builder: (context, state) => const TermsPage()),
+      GoRoute(
+        path: '/privacy',
+        builder: (context, state) => const PrivacyPage(),
+      ),
+      GoRoute(
+        path: '/contact',
+        builder: (context, state) => const ContactPage(),
+      ),
       GoRoute(path: '/login', builder: (context, state) => const LoginPage()),
       ShellRoute(
         navigatorKey: _shellNavigatorKey,

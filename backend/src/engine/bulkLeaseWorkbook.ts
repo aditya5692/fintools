@@ -1,6 +1,6 @@
 import ExcelJS from 'exceljs';
 import * as XLSX from 'xlsx';
-import { isFlexibleDateString, normalizeDateToIso } from '../helpers';
+import { addDaysUTC, addMonthsSafe, formatIsoDateUTC, isFlexibleDateString, normalizeDateToIso, parseIsoDateUTC } from '../helpers';
 
 export interface ParsedBulkRentSlab {
     fromDate: string;
@@ -14,7 +14,10 @@ export interface ParsedBulkLeaseRow {
     contractReference: string;
     title: string;
     vendor: string;
+    lessee?: string;
     scope: string;
+    currency: string;
+    possessionDate?: string;
     commencementDate: string;
     endDate?: string;
     leaseTermMonths?: number;
@@ -27,6 +30,7 @@ export interface ParsedBulkLeaseRow {
     initialDiscountRate: number;
     escalationRate: number;
     escalationFrequencyMonths: number;
+    escalationFixedAmount: number;
     rentFreePeriods: number;
     securityDeposit: number;
     securityDepositRate?: number;
@@ -48,8 +52,10 @@ export interface ParsedBulkLeaseRow {
     ownershipTransfers: boolean;
     underlyingAssetUsefulLifeMonths?: number;
     residualValueGuarantee: number;
+    terminationPenalty: number;
     applyShortTermExemption: boolean;
     applyLowValueExemption: boolean;
+    underlyingAssetNewValue?: number;
     rentSlabs?: ParsedBulkRentSlab[];
     notes?: string;
 }
@@ -143,7 +149,10 @@ export async function generateBulkLeaseTemplateExcel(): Promise<Uint8Array> {
         { header: 'Contract_Reference', key: 'contractRef', width: 18 },
         { header: 'Title*', key: 'title', width: 32 },
         { header: 'Vendor', key: 'vendor', width: 24 },
+        { header: 'Lessee', key: 'lessee', width: 22 },
         { header: 'Asset_Scope', key: 'scope', width: 14 },
+        { header: 'Currency', key: 'currency', width: 11 },
+        { header: 'Possession_Date', key: 'possessionDate', width: 16 },
         { header: 'Start_Date*', key: 'startDate', width: 15 },
         { header: 'End_Date', key: 'endDate', width: 15 },
         { header: 'Lease_Term_Months', key: 'termMonths', width: 18 },
@@ -179,14 +188,14 @@ export async function generateBulkLeaseTemplateExcel(): Promise<Uint8Array> {
         { header: 'Residual_Value_Guarantee_INR', key: 'rvg', width: 26 },
         { header: 'Short_Term_Exemption', key: 'shortTerm', width: 20 },
         { header: 'Low_Value_Exemption', key: 'lowValue', width: 20 },
-        { header: 'Notes', key: 'notes', width: 30 },
+        { header: 'Notes', key: 'notes', width: 32 },
     ];
     leasesSheet.getRow(1).eachCell((cell, colNumber) => {
         cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
-        // Color-code header bands: Navy = Core (1–15), Slate Blue = Escalation/Deposit/ROU Adjustments (16–26), Teal = Tax/Options/Exemptions (27–41)
-        const bgArgb = colNumber <= 15
+        // Color-code header bands: Navy = Core (1–18), Slate Blue = Escalation/Deposit/ROU Adjustments (19–29), Teal = Tax/Options/Exemptions (30–44)
+        const bgArgb = colNumber <= 18
             ? 'FF0F172A'
-            : (colNumber <= 26 ? 'FF1E3A8A' : 'FF115E59');
+            : (colNumber <= 29 ? 'FF1E3A8A' : 'FF115E59');
         cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: bgArgb } };
     });
 
@@ -196,7 +205,10 @@ export async function generateBulkLeaseTemplateExcel(): Promise<Uint8Array> {
             contractRef: 'AGR-2019-01',
             title: 'Multi-Slab Office (2019-2027)',
             vendor: 'Commercial Landlord Pvt Ltd',
+            lessee: '',
             scope: 'PROPERTY',
+            currency: 'INR',
+            possessionDate: '',
             startDate: '01-04-2019',
             endDate: '31-12-2027',
             termMonths: 105,
@@ -239,7 +251,10 @@ export async function generateBulkLeaseTemplateExcel(): Promise<Uint8Array> {
             contractRef: 'AGR-2025-02',
             title: 'Mumbai Central Warehouse',
             vendor: 'Apex Logistics Parks',
+            lessee: '',
             scope: 'PROPERTY',
+            currency: 'INR',
+            possessionDate: '',
             startDate: '01-04-2025',
             endDate: '31-03-2028',
             termMonths: 36,
@@ -282,7 +297,10 @@ export async function generateBulkLeaseTemplateExcel(): Promise<Uint8Array> {
             contractRef: 'AGR-2025-03',
             title: 'Executive Fleet Vehicle 01',
             vendor: 'Prime Fleet Leasing',
+            lessee: '',
             scope: 'VEHICLE',
+            currency: 'INR',
+            possessionDate: '',
             startDate: '01-06-2025',
             endDate: '31-05-2029',
             termMonths: 48,
@@ -320,10 +338,105 @@ export async function generateBulkLeaseTemplateExcel(): Promise<Uint8Array> {
             lowValue: 'FALSE',
             notes: 'Fixed rent paid in advance',
         },
+        {
+            leaseId: 'LSE-004',
+            contractRef: 'AGR-2026-04',
+            title: 'Pune Guest House (Short-Term Exempt)',
+            vendor: 'Skyline Residency LLP',
+            lessee: '',
+            scope: 'PROPERTY',
+            currency: 'INR',
+            possessionDate: '',
+            startDate: '01-04-2026',
+            endDate: '28-02-2027',
+            termMonths: 11,
+            frequency: 'MONTHLY',
+            timing: 'END',
+            paymentDay: '',
+            ibrType: 'ANNUALISED',
+            rentMode: 'FIXED',
+            rent: 35000,
+            rate: 8.5,
+            escPct: 0,
+            escFreq: 12,
+            rentFree: 0,
+            deposit: 0,
+            depositRate: '',
+            advAdj: 0,
+            prepaid: 0,
+            idc: 0,
+            incentives: 0,
+            restoration: 0,
+            restorationRate: '',
+            cam: 0,
+            combineCam: 'FALSE',
+            blockedGst: 0,
+            recGst: 0,
+            tds194I: 0,
+            extMonths: 0,
+            extCertain: 'FALSE',
+            poPrice: 0,
+            poCertain: 'FALSE',
+            ownershipTransfers: 'FALSE',
+            usefulLife: '',
+            rvg: 0,
+            shortTerm: 'TRUE',
+            lowValue: 'FALSE',
+            notes: 'Ind AS 116.5 Short-Term Exemption (<=12m, straight-line expense)',
+        },
+        {
+            leaseId: 'LSE-005',
+            contractRef: 'AGR-2026-05',
+            title: 'Office Printer & Coffee Machine (Low-Value)',
+            vendor: 'TechRent Solutions',
+            lessee: '',
+            scope: 'EQUIPMENT',
+            currency: 'INR',
+            possessionDate: '',
+            startDate: '01-04-2026',
+            endDate: '31-03-2029',
+            termMonths: 36,
+            frequency: 'MONTHLY',
+            timing: 'END',
+            paymentDay: '',
+            ibrType: 'ANNUALISED',
+            rentMode: 'FIXED',
+            rent: 8500,
+            rate: 8.5,
+            escPct: 0,
+            escFreq: 12,
+            rentFree: 0,
+            deposit: 0,
+            depositRate: '',
+            advAdj: 0,
+            prepaid: 0,
+            idc: 0,
+            incentives: 0,
+            restoration: 0,
+            restorationRate: '',
+            cam: 0,
+            combineCam: 'FALSE',
+            blockedGst: 0,
+            recGst: 18,
+            tds194I: 2,
+            extMonths: 0,
+            extCertain: 'FALSE',
+            poPrice: 0,
+            poCertain: 'FALSE',
+            ownershipTransfers: 'FALSE',
+            usefulLife: '',
+            rvg: 0,
+            shortTerm: 'FALSE',
+            lowValue: 'TRUE',
+            notes: 'Ind AS 116.5 Low-Value Exemption (straight-line expense)',
+        },
     ]);
 
-    // Add Excel data-validation dropdowns on enum & boolean columns (rows 2..501)
-    const addListValidation = (colLetter: string, formula: string) => {
+    // Add Excel data-validation dropdowns dynamically by column key (rows 2..501)
+    const addListValidationByKey = (colKey: string, formula: string) => {
+        const colIdx = leasesSheet.columns.findIndex((c) => c.key === colKey);
+        if (colIdx < 0) return;
+        const colLetter = leasesSheet.getColumn(colIdx + 1).letter;
         for (let r = 2; r <= 501; r++) {
             leasesSheet.getCell(`${colLetter}${r}`).dataValidation = {
                 type: 'list',
@@ -332,12 +445,15 @@ export async function generateBulkLeaseTemplateExcel(): Promise<Uint8Array> {
             };
         }
     };
-    addListValidation('E', '"PROPERTY,VEHICLE,EQUIPMENT,OTHER"');
-    addListValidation('I', '"MONTHLY,QUARTERLY,SEMI_ANNUAL,ANNUAL"');
-    addListValidation('J', '"END,BEGINNING,MID,CUSTOM"');
-    addListValidation('L', '"ANNUALISED,PERIOD_SPECIFIC"');
-    addListValidation('M', '"FIXED,PERCENT_ESCALATION,CUSTOM_SLABS"');
-    ['AB', 'AG', 'AI', 'AJ', 'AM', 'AN'].forEach((col) => addListValidation(col, '"TRUE,FALSE"'));
+    addListValidationByKey('scope', '"PROPERTY,VEHICLE,EQUIPMENT,OTHER"');
+    addListValidationByKey('currency', '"INR,USD,EUR,GBP,AED,SGD"');
+    addListValidationByKey('frequency', '"MONTHLY,QUARTERLY,SEMI_ANNUAL,ANNUAL"');
+    addListValidationByKey('timing', '"END,BEGINNING,MID,CUSTOM"');
+    addListValidationByKey('ibrType', '"ANNUALISED,PERIOD_SPECIFIC"');
+    addListValidationByKey('rentMode', '"FIXED,PERCENT_ESCALATION,CUSTOM_SLABS"');
+    ['combineCam', 'extCertain', 'poCertain', 'ownershipTransfers', 'shortTerm', 'lowValue'].forEach((k) =>
+        addListValidationByKey(k, '"TRUE,FALSE"')
+    );
 
     // ─── Sheet 2: Rent_Slabs ─────────────────────────────────────────────────
     const slabsSheet = wb.addWorksheet('Rent_Slabs', {
@@ -411,9 +527,10 @@ export async function parseBulkLeaseWorkbook(
     let wb: XLSX.WorkBook;
     if (fileBase64 && fileBase64.trim().length > 0) {
         const buf = Buffer.from(fileBase64, 'base64');
-        wb = XLSX.read(buf, { type: 'buffer', cellDates: true });
+        // Keep cellDates: false so Excel date serials convert via pure UTC without local-timezone -1 day shifts
+        wb = XLSX.read(buf, { type: 'buffer', cellDates: false });
     } else if (csvText && csvText.trim().length > 0) {
-        wb = XLSX.read(csvText, { type: 'string', cellDates: true });
+        wb = XLSX.read(csvText, { type: 'string', cellDates: false });
     } else {
         throw new Error('No Excel or CSV file content provided.');
     }
@@ -447,7 +564,12 @@ export async function parseBulkLeaseWorkbook(
             }
             const idKey = String(norm.leaseid || norm.contractreference || norm.id || '').trim().toUpperCase();
             const fromDate = parseExcelDateValue(norm.fromdate || norm.startdate || norm.from);
-            const toDate = parseExcelDateValue(norm.todate || norm.enddate || norm.to);
+            const months = Math.round(parseCleanNumber(norm.months ?? norm.durationmonths ?? norm.tenure, 0));
+            let toDate = parseExcelDateValue(norm.todate || norm.enddate || norm.to);
+            if (!toDate && fromDate && months > 0) {
+                const startObj = parseIsoDateUTC(fromDate);
+                toDate = formatIsoDateUTC(addDaysUTC(addMonthsSafe(startObj, months), -1));
+            }
             const amount = parseCleanNumber(norm.rentamountinr ?? norm.rentamount ?? norm.amount ?? norm.rent, -1);
             const label = String(norm.remark || norm.label || norm.notes || '').trim();
 
@@ -494,6 +616,7 @@ export async function parseBulkLeaseWorkbook(
         if (!title) return; // skip empty trailing rows
 
         const startDate = parseExcelDateValue(norm.startdate || norm.commencementdate || norm.fromdate);
+        const possessionDate = parseExcelDateValue(norm.possessiondate || norm.handoverdate || norm.fitoutdate);
         const endDate = parseExcelDateValue(norm.enddate || norm.todate || norm.expirydate);
         const termMonths = Math.round(parseCleanNumber(norm.leasetermmonths || norm.termmonths || norm.tenuremonths || norm.months, 0));
 
@@ -505,6 +628,13 @@ export async function parseBulkLeaseWorkbook(
         const linkedSlabs = slabsByLeaseId.get(idKey);
         if (linkedSlabs && linkedSlabs.length > 0) {
             linkedSlabs.sort((a, b) => a.fromDate.localeCompare(b.fromDate));
+            // Auto-close any slab missing To_Date right before the next slab's From_Date
+            for (let sIdx = 0; sIdx < linkedSlabs.length - 1; sIdx++) {
+                if (!linkedSlabs[sIdx].toDate) {
+                    const nextStart = parseIsoDateUTC(linkedSlabs[sIdx + 1].fromDate);
+                    linkedSlabs[sIdx].toDate = formatIsoDateUTC(addDaysUTC(nextStart, -1));
+                }
+            }
             matchedLeaseIds.add(idKey);
         }
 
@@ -527,7 +657,10 @@ export async function parseBulkLeaseWorkbook(
             contractReference: String(norm.contractreference || norm.ref || leaseId).trim(),
             title,
             vendor: String(norm.vendor || norm.lessor || norm.landlord || '').trim(),
+            ...(String(norm.lessee || norm.entity || '').trim() ? { lessee: String(norm.lessee || norm.entity || '').trim() } : {}),
             scope: normalizeScope(norm.assetscope || norm.scope || norm.assetclass),
+            currency: String(norm.currency || 'INR').trim().toUpperCase() || 'INR',
+            ...(possessionDate ? { possessionDate } : {}),
             commencementDate: startDate || new Date().toISOString().split('T')[0],
             ...(endDate ? { endDate } : {}),
             ...(termMonths > 0 ? { leaseTermMonths: termMonths } : {}),
@@ -537,7 +670,7 @@ export async function parseBulkLeaseWorkbook(
             ibrType: String(norm.ibrtype || 'ANNUALISED').trim().toUpperCase() === 'PERIOD_SPECIFIC'
                 ? 'PERIOD_SPECIFIC'
                 : 'ANNUALISED',
-            rentScheduleMode: String(norm.rentschedulemode || (linkedSlabs && linkedSlabs.length > 0 ? 'CUSTOM_SLABS' : 'FIXED')).trim().toUpperCase(),
+            rentScheduleMode: String(norm.rentschedulemode || (linkedSlabs && linkedSlabs.length > 0 ? 'CUSTOM_SLABS' : (parseCleanNumber(norm.escalationpct ?? norm.escalationrate, 0) > 0 ? 'PERCENT_ESCALATION' : 'FIXED'))).trim().toUpperCase(),
             monthlyPayment: baseRent,
             initialDiscountRate: parseCleanNumber(
                 norm.discountratepct ?? norm.initialdiscountrate ?? norm.ibr ?? norm.discountrate,
@@ -548,6 +681,7 @@ export async function parseBulkLeaseWorkbook(
                 1,
                 Math.round(parseCleanNumber(norm.escalationfreqmonths ?? norm.escalationfrequencymonths, 12))
             ),
+            escalationFixedAmount: parseCleanNumber(norm.escalationfixedamount ?? norm.fixedescalationinr, 0),
             rentFreePeriods: Math.max(0, Math.round(parseCleanNumber(norm.rentfreeperiods ?? norm.rentfree, 0))),
             securityDeposit: parseCleanNumber(norm.securitydepositinr ?? norm.securitydeposit, 0),
             ...(optPosNum(norm.depositmarketratepct ?? norm.securitydepositrate) ? { securityDepositRate: optPosNum(norm.depositmarketratepct ?? norm.securitydepositrate) } : {}),
@@ -572,8 +706,10 @@ export async function parseBulkLeaseWorkbook(
             ownershipTransfers: toBool(norm.ownershiptransfers),
             ...(optPosNum(norm.usefullifemonths ?? norm.underlyingassetusefullifemonths) ? { underlyingAssetUsefulLifeMonths: Math.round(optPosNum(norm.usefullifemonths ?? norm.underlyingassetusefullifemonths)!) } : {}),
             residualValueGuarantee: parseCleanNumber(norm.residualvalueguaranteeinr ?? norm.residualvalueguarantee, 0),
+            terminationPenalty: parseCleanNumber(norm.terminationpenaltyinr ?? norm.terminationpenalty, 0),
             applyShortTermExemption: toBool(norm.shorttermexemption ?? norm.applyshorttermexemption),
             applyLowValueExemption: toBool(norm.lowvalueexemption ?? norm.applylowvalueexemption),
+            ...(optPosNum(norm.underlyingassetnewvalue ?? norm.assetnewvalueusd) ? { underlyingAssetNewValue: optPosNum(norm.underlyingassetnewvalue ?? norm.assetnewvalueusd) } : {}),
             ...(linkedSlabs && linkedSlabs.length > 0 ? { rentSlabs: linkedSlabs } : {}),
             notes: String(norm.notes || '').trim(),
         });

@@ -459,6 +459,14 @@ export function buildLeaseCashFlowsDetailed(opts: CashFlowBuilderOptions): Detai
             }))
             .sort((a, b) => a.fromDate.localeCompare(b.fromDate));
 
+        // Auto-close any open-ended slab before the next slab's fromDate so Slabs 2..N are never shadowed
+        for (let sIdx = 0; sIdx < normalizedSlabs.length - 1; sIdx++) {
+            if (!normalizedSlabs[sIdx].toDate) {
+                const nextStart = parseIsoDateUTC(normalizedSlabs[sIdx + 1].fromDate);
+                normalizedSlabs[sIdx].toDate = formatIsoDateUTC(addDaysUTC(nextStart, -1));
+            }
+        }
+
         const baseStartDate = parseIsoDateUTC(opts.commencementDate || new Date().toISOString());
         const mppInt = Math.round(monthsPerPeriod);
 

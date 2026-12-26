@@ -1,4 +1,5 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
+import { prisma } from './tenant';
 
 type VerifyIdTokenFn = (token: string) => Promise<{
     uid: string;
@@ -10,15 +11,19 @@ type VerifyIdTokenFn = (token: string) => Promise<{
 
 let firebaseReady = false;
 let verifyIdTokenFn: VerifyIdTokenFn | null = null;
+let setCustomClaimsFn: ((uid: string, claims: Record<string, unknown>) => Promise<void>) | null = null;
 let firebaseInitializedAttempted = false;
+
+function getFirebaseServiceAccountRaw(): string | undefined {
+    return process.env.FIREBASE_SERVICE_ACCOUNT_JSON || process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
+}
 
 function ensureFirebaseAdmin(): boolean {
     if (firebaseInitializedAttempted) return firebaseReady;
     firebaseInitializedAttempted = true;
 
-    const hasCredentials = Boolean(
-        process.env.FIREBASE_SERVICE_ACCOUNT_KEY || process.env.GOOGLE_APPLICATION_CREDENTIALS
-    );
+    const rawSa = getFirebaseServiceAccountRaw();
+    const hasCredentials = Boolean(rawSa || process.env.GOOGLE_APPLICATION_CREDENTIALS);
     if (!hasCredentials) {
         return false;
     }
@@ -31,14 +36,17 @@ function ensureFirebaseAdmin(): boolean {
         const { getAuth } = require('firebase-admin/auth');
 
         if (!getApps().length) {
-            if (process.env.FIREBASE_SERVICE_ACCOUNT_KEY) {
-                const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_KEY);
+            if (rawSa) {
+                const serviceAccount = JSON.parse(rawSa);
                 initializeApp({ credential: cert(serviceAccount) });
             } else {
                 initializeApp();
             }
         }
-        verifyIdTokenFn = (token: string) => getAuth().verifyIdToken(token);
+        const authInstance = getAuth();
+        verifyIdTokenFn = (token: string) => authInstance.verifyIdToken(token);
+        setCustomClaimsFn = (uid: string, claims: Record<string, unknown>) =>
+            authInstance.setCustomUserClaims(uid, claims);
         firebaseReady = true;
     } catch (error) {
         console.error('Firebase Admin initialization error:', error);
@@ -46,6 +54,15 @@ function ensureFirebaseAdmin(): boolean {
     }
 
     return firebaseReady;
+}
+
+export async function syncFirebaseCustomClaims(uid: string, tenantId: string, role: string): Promise<void> {
+    if (!uid || !ensureFirebaseAdmin() || !setCustomClaimsFn) return;
+    try {
+        await setCustomClaimsFn(uid, { tenantId, role });
+    } catch {
+        // Non-fatal: DB user record remains authoritative fallback
+    }
 }
 
 declare module 'fastify' {
@@ -101,8 +118,33 @@ export async function authenticate(request: FastifyRequest, reply: FastifyReply)
 
     try {
         const decodedToken = await verifyIdTokenFn(token);
-        const tenantId = (decodedToken.tenantId as string) || (isProd ? '' : decodedToken.uid);
-        const role = (decodedToken.role as string) || 'VIEWER';
+        let tenantId = (decodedToken.tenantId as string) || '';
+        let role = (decodedToken.role as string) || '';
+
+        // Resolve authoritative tenantId & role from PostgreSQL User table when claims are absent
+        if (!tenantId || !role) {
+            try {
+                const dbUser = await prisma.user.findFirst({
+                    where: decodedToken.email
+                        ? { OR: [{ ssoId: decodedToken.uid }, { email: decodedToken.email.toLowerCase() }] }
+                        : { ssoId: decodedToken.uid },
+                });
+                if (dbUser) {
+                    if (dbUser.status === 'Suspended') {
+                        return reply.status(403).send({ status: 'error', message: 'Account suspended by workspace administrator' });
+                    }
+                    tenantId = tenantId || dbUser.tenantId;
+                    role = role || dbUser.role;
+                }
+            } catch {
+                // DB offline: fall back to token claims only
+            }
+        }
+
+        if (!tenantId && !isProd) {
+            tenantId = decodedToken.uid;
+        }
+        role = role || 'VIEWER';
 
         if (!tenantId) {
             return reply.status(403).send({ status: 'error', message: 'Forbidden: No tenant context' });

@@ -235,6 +235,7 @@ class _UnifiedAmendmentScreenState
         modificationType: modificationType,
         paymentFrequency: widget.contract.paymentFrequency,
         paymentTiming: widget.contract.paymentTiming,
+        paymentDayOfMonth: widget.contract.paymentDayOfMonth,
         ibrType: widget.contract.ibrType,
         decreaseInScopePercentage: computedDecreasePct,
       );
@@ -256,6 +257,7 @@ class _UnifiedAmendmentScreenState
         rouAdjustment: (modData['rouAdjustment'] as num).toDouble(),
         previousIBR: widget.contract.discountRate,
         newIBR: rateToSend,
+        gainLoss: ((modData['totalGainLossPnl'] as num?) ?? 0).toDouble(),
         reason: reason,
       );
 

@@ -14,11 +14,18 @@ class PricingPage extends StatefulWidget {
 
 class _PricingPageState extends State<PricingPage> {
   bool _isAnnual = true;
+  int _estimatedLeases = 45;
   final _inrFmt = NumberFormat.currency(
     locale: 'en_IN',
     symbol: '₹',
     decimalDigits: 0,
   );
+
+  PlanDefinition get _recommendedPlan {
+    if (_estimatedLeases <= 25) return availablePlans[0];
+    if (_estimatedLeases <= 150) return availablePlans[1];
+    return availablePlans[2];
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -100,7 +107,11 @@ class _PricingPageState extends State<PricingPage> {
                           ],
                         ),
                       ),
-                      const SizedBox(height: 40),
+                      const SizedBox(height: 32),
+
+                      // Interactive Portfolio Sizing & ROI Estimator
+                      _buildRoiEstimator(context, width),
+                      const SizedBox(height: 36),
 
                       // Unified Plans Grid (Single Source of Truth from subscription_provider.dart)
                       ResponsiveGrid(
@@ -111,6 +122,10 @@ class _PricingPageState extends State<PricingPage> {
                             .map((plan) => _buildPlanCard(context, plan))
                             .toList(),
                       ),
+                      const SizedBox(height: 48),
+
+                      // Side-by-Side Feature Comparison Matrix
+                      _buildComparisonMatrix(),
                       const SizedBox(height: 48),
 
                       // SMB & Enterprise Procurement Assurance Strip
@@ -188,10 +203,7 @@ class _PricingPageState extends State<PricingPage> {
                               ),
                             ),
                             ElevatedButton(
-                              onPressed: () => showDemoRequestDialog(
-                                context,
-                                source: 'pricing_ca_partner',
-                              ),
+                              onPressed: () => context.go('/contact'),
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: const Color(0xFF4F46E5),
                                 foregroundColor: Colors.white,
@@ -418,6 +430,253 @@ class _PricingPageState extends State<PricingPage> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildRoiEstimator(BuildContext context, double width) {
+    final rec = _recommendedPlan;
+    final annualExGst = rec.totalBilledAmount(true);
+    final annualGst = (annualExGst * 0.18).round();
+    final annualInclGst = annualExGst + annualGst;
+    final hoursSavedPerQuarter = (_estimatedLeases * 0.65).clamp(8, 320).round();
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.all(width < 600 ? 18 : 24),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFC7D2FE)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.tune, color: Color(0xFF4F46E5), size: 20),
+                  SizedBox(width: 8),
+                  Text(
+                    'Interactive Portfolio Sizing & GST Cost Estimator',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                ],
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFEEF2FF),
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Text(
+                  'Recommended: ${rec.name} Plan',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFF4338CA),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Active Leases in Portfolio: ${_estimatedLeases >= 500 ? '500+' : _estimatedLeases} lease(s)',
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFF334155),
+                      ),
+                    ),
+                    Slider(
+                      value: _estimatedLeases.toDouble(),
+                      min: 5,
+                      max: 500,
+                      divisions: 99,
+                      activeColor: const Color(0xFF4F46E5),
+                      onChanged: (v) =>
+                          setState(() => _estimatedLeases = v.round()),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          ResponsiveGrid(
+            minItemWidth: 200,
+            spacing: 12,
+            runSpacing: 12,
+            children: [
+              _roiTile(
+                'Recommended Plan',
+                '${rec.name} (${rec.maxLeases >= 9999 ? 'Unlimited' : 'Up to ${rec.maxLeases}'} leases)',
+                const Color(0xFF4F46E5),
+              ),
+              _roiTile(
+                'Annual Cost (Excl. GST)',
+                '${_inrFmt.format(annualExGst)} / yr',
+                const Color(0xFF0F172A),
+              ),
+              _roiTile(
+                'Total Incl. 18% GST',
+                '${_inrFmt.format(annualInclGst)} / yr',
+                const Color(0xFF0369A1),
+              ),
+              _roiTile(
+                'Est. Audit Hours Saved',
+                '~$hoursSavedPerQuarter hrs / quarter',
+                const Color(0xFF059669),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _roiTile(String label, String value, Color accent) {
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            label,
+            style: const TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 14.5,
+              fontWeight: FontWeight.w800,
+              color: accent,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildComparisonMatrix() {
+    const matrixRows = [
+      ('Active Lease Limit', 'Up to 25', 'Up to 150', 'Unlimited (5,000+ tested)'),
+      ('Team Seats (RBAC)', '3 seats', '10 seats', '50+ seats'),
+      ('3-Sheet Excel Bulk Onboarding', 'Included', 'Included (500/batch)', 'Included + Assisted Cutover'),
+      ('Short-Term & Low-Value Exemptions', 'Included', 'Included', 'Included'),
+      ('Day-2 Modifications & Terminations', '—', 'Included (Para 39–46A)', 'Included + Custom Scenarios'),
+      ('3-Col Comparative Schedule III Notes', 'Basic Summary', 'Full 12-Section Pack', 'Multi-Entity Consolidated'),
+      ('Ind AS 118 / IFRS 18 & MPM EBITDA Bridge', 'P&L Category Map', 'Full + Excel Tab (FY26–27)', 'Full + Para 65 Core Financing'),
+      ('Ind AS 12 Gross DTA/DTL & 109/37', '—', 'Included', 'Included'),
+      ('Maker-Checker & ICFR Period Locks', '—', 'Included', 'Included + SSO / Audit API'),
+      ('Special Leases (B58, 102A, Lessor)', '—', '—', 'Included'),
+      ('Ind AS 21 Multi-Currency FX', '—', '—', 'Included'),
+      ('Deployment & High Availability', 'Shared Cloud', 'Shared Cloud', 'Load-Balanced Multi-Replica / VPC'),
+    ];
+
+    return Column(
+      children: [
+        const Text(
+          'Compare Plans Side-by-Side',
+          style: TextStyle(
+            fontSize: 25,
+            fontWeight: FontWeight.w800,
+            color: Color(0xFF0F172A),
+          ),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Every tier uses the exact same deterministic Ind AS 116 / IFRS 16 calculation kernel.',
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 14, color: Color(0xFF64748B)),
+        ),
+        const SizedBox(height: 20),
+        Container(
+          width: double.infinity,
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: const Color(0xFFE2E8F0)),
+          ),
+          child: ScrollableDataTable(
+            child: DataTable(
+              headingRowColor: WidgetStateProperty.all(const Color(0xFF0F172A)),
+              headingTextStyle: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.bold,
+                fontSize: 13,
+              ),
+              dataRowMinHeight: 46,
+              dataRowMaxHeight: 54,
+              columns: const [
+                DataColumn(label: Text('Capability')),
+                DataColumn(label: Text('Starter')),
+                DataColumn(label: Text('Professional')),
+                DataColumn(label: Text('Enterprise')),
+              ],
+              rows: matrixRows
+                  .map(
+                    (r) => DataRow(
+                      cells: [
+                        DataCell(
+                          Text(
+                            r.$1,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFF0F172A),
+                            ),
+                          ),
+                        ),
+                        DataCell(Text(r.$2, style: const TextStyle(fontSize: 13))),
+                        DataCell(
+                          Text(
+                            r.$3,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFF4338CA),
+                            ),
+                          ),
+                        ),
+                        DataCell(
+                          Text(
+                            r.$4,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFF047857),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                  .toList(),
+            ),
+          ),
+        ),
+      ],
     );
   }
 

@@ -388,17 +388,19 @@ export function processLeaseModification(
     }));
 
     const totalGainLossPnl = gainLossOnTermination.plus(gainLossOnRouFloor).toDecimalPlaces(4);
+    const netLiabilityAdjustment = newLiability.minus(startingLiability).toDecimalPlaces(4);
+    const netRouAdjustment = newRou.minus(startingRou).toDecimalPlaces(4);
 
     return {
         modificationType,
         effectivePeriod,
         discountRateApplied,
-        preModificationLiability: workingLiability.toDecimalPlaces(4),
-        preModificationRou: workingRou.toDecimalPlaces(4),
+        preModificationLiability: startingLiability.toDecimalPlaces(4),
+        preModificationRou: startingRou.toDecimalPlaces(4),
         newLiability: newLiability.toDecimalPlaces(4),
         newRou: newRou.toDecimalPlaces(4),
-        liabilityAdjustment,
-        rouAdjustment: rouAdjustment.toDecimalPlaces(4),
+        liabilityAdjustment: netLiabilityAdjustment,
+        rouAdjustment: netRouAdjustment,
         liabilityDerecognized,
         rouDerecognized,
         gainLossOnTermination,

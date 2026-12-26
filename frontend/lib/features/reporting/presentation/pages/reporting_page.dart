@@ -37,6 +37,8 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
   bool _isExporting = false;
   bool _showYearWise = false;
   bool _exactFigures = true;
+  bool _isCoreFinancingEntity = false; // Ind AS 118 / IFRS 18 Para 65 main business activity toggle
+  String _activeSection = 'STATUTORY'; // STATUTORY, INDAS118, MATURITY, ROLLFORWARD, LEASES, ALL
   String? _lockedUntilDate;
   String? _lastContractsSignature;
 
@@ -362,17 +364,81 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
               ),
             ],
             const SizedBox(height: 24),
-            if (_reportData != null) _reportSummary(),
-            if (_reportData != null) const SizedBox(height: 24),
-            if (_reportData != null) _comparativeDisclosureTable(),
-            if (_reportData != null) const SizedBox(height: 24),
-            if (_reportData != null) _disclosures(),
-            if (_reportData != null) const SizedBox(height: 24),
-            if (_reportData != null) _rollForwardAndReconciliation(),
-            if (_reportData != null) const SizedBox(height: 24),
-            if (_reportData != null) _leaseDetails(),
+            if (_reportData != null) ...[
+              _reportSummary(),
+              const SizedBox(height: 18),
+              _sectionSwitcher(),
+              const SizedBox(height: 18),
+              if (_activeSection == 'STATUTORY' || _activeSection == 'ALL') ...[
+                _comparativeDisclosureTable(),
+                const SizedBox(height: 20),
+              ],
+              if (_activeSection == 'INDAS118' || _activeSection == 'ALL') ...[
+                _indAs118PresentationSection(),
+                const SizedBox(height: 20),
+              ],
+              if (_activeSection == 'MATURITY' || _activeSection == 'ALL') ...[
+                _disclosures(),
+                const SizedBox(height: 20),
+              ],
+              if (_activeSection == 'ROLLFORWARD' || _activeSection == 'ALL') ...[
+                _rollForwardAndReconciliation(),
+                const SizedBox(height: 20),
+              ],
+              if (_activeSection == 'LEASES' || _activeSection == 'ALL')
+                _leaseDetails(),
+            ],
           ],
         ],
+      ),
+    );
+  }
+
+  Widget _sectionSwitcher() {
+    const sections = [
+      ('STATUTORY', 'Statutory Note (3-Col)', Icons.table_chart_outlined),
+      ('INDAS118', 'Ind AS 118 / IFRS 18', Icons.auto_awesome_outlined),
+      ('MATURITY', 'Maturity & Deferred Tax', Icons.pie_chart_outline),
+      ('ROLLFORWARD', 'Roll-Forwards & Cash Flows', Icons.compare_arrows),
+      ('LEASES', 'Lease-wise Breakdown', Icons.list_alt),
+      ('ALL', 'View All', Icons.view_agenda_outlined),
+    ];
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+      ),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: sections.map((entry) {
+          final isSel = _activeSection == entry.$1;
+          return ChoiceChip(
+            avatar: Icon(
+              entry.$3,
+              size: 16,
+              color: isSel ? const Color(0xFF4F46E5) : const Color(0xFF64748B),
+            ),
+            label: Text(
+              entry.$2,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: isSel ? FontWeight.w700 : FontWeight.w500,
+                color: isSel ? const Color(0xFF312E81) : const Color(0xFF475569),
+              ),
+            ),
+            selected: isSel,
+            selectedColor: const Color(0xFFEEF2FF),
+            side: BorderSide(
+              color: isSel ? const Color(0xFF818CF8) : const Color(0xFFE2E8F0),
+            ),
+            onSelected: (_) => setState(() => _activeSection = entry.$1),
+          );
+        }).toList(),
       ),
     );
   }
@@ -765,6 +831,788 @@ class _ReportingPageState extends ConsumerState<ReportingPage> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _indAs118PresentationSection() {
+    final s = _reportData!['summary'] as Map<String, dynamic>;
+    final comp = (s['comparative'] as Map<String, dynamic>?) ?? {};
+    final cum = (comp['cumulative'] as Map<String, dynamic>?) ?? s;
+    final beg = comp['beginning'] as Map<String, dynamic>?;
+
+    final cur118 = s['indAs118Presentation'] as Map<String, dynamic>?;
+    final cum118 =
+        (cum['indAs118Presentation'] as Map<String, dynamic>?) ?? cur118;
+    final beg118 = beg?['indAs118Presentation'] as Map<String, dynamic>?;
+    if (cur118 == null) return const SizedBox.shrink();
+
+    double numAt(Map<String, dynamic>? root, String cat, String key) {
+      final sub = root?[cat] as Map<String, dynamic>?;
+      return ((sub?[key] as num?) ?? 0).toDouble();
+    }
+
+    // Operating category components
+    final opDepCum = numAt(cum118, 'operatingCategory', 'rouDepreciationExpense');
+    final opDepBeg = numAt(beg118, 'operatingCategory', 'rouDepreciationExpense');
+    final opDepCur = numAt(cur118, 'operatingCategory', 'rouDepreciationExpense');
+
+    final opStCum = numAt(cum118, 'operatingCategory', 'shortTermLeaseExpense');
+    final opStBeg = numAt(beg118, 'operatingCategory', 'shortTermLeaseExpense');
+    final opStCur = numAt(cur118, 'operatingCategory', 'shortTermLeaseExpense');
+
+    final opLvCum = numAt(cum118, 'operatingCategory', 'lowValueLeaseExpense');
+    final opLvBeg = numAt(beg118, 'operatingCategory', 'lowValueLeaseExpense');
+    final opLvCur = numAt(cur118, 'operatingCategory', 'lowValueLeaseExpense');
+
+    final opVarCum = numAt(cum118, 'operatingCategory', 'variableLeaseExpense');
+    final opVarBeg = numAt(beg118, 'operatingCategory', 'variableLeaseExpense');
+    final opVarCur = numAt(cur118, 'operatingCategory', 'variableLeaseExpense');
+
+    final opModCum = numAt(cum118, 'operatingCategory', 'modificationGainLoss');
+    final opModBeg = numAt(beg118, 'operatingCategory', 'modificationGainLoss');
+    final opModCur = numAt(cur118, 'operatingCategory', 'modificationGainLoss');
+
+    final opTermCum = numAt(cum118, 'operatingCategory', 'terminationGainLoss');
+    final opTermBeg = numAt(beg118, 'operatingCategory', 'terminationGainLoss');
+    final opTermCur = numAt(cur118, 'operatingCategory', 'terminationGainLoss');
+
+    final opSubCum = numAt(cum118, 'operatingCategory', 'subleaseIncome');
+    final opSubBeg = numAt(beg118, 'operatingCategory', 'subleaseIncome');
+    final opSubCur = numAt(cur118, 'operatingCategory', 'subleaseIncome');
+
+    // Financing category components
+    final finIntCum = numAt(cum118, 'financingCategory', 'leaseLiabilityInterestExpense');
+    final finIntBeg = numAt(beg118, 'financingCategory', 'leaseLiabilityInterestExpense');
+    final finIntCur = numAt(cur118, 'financingCategory', 'leaseLiabilityInterestExpense');
+
+    final finFxCum = numAt(cum118, 'financingCategory', 'fxDifferencesOnLeaseLiability');
+    final finFxBeg = numAt(beg118, 'financingCategory', 'fxDifferencesOnLeaseLiability');
+    final finFxCur = numAt(cur118, 'financingCategory', 'fxDifferencesOnLeaseLiability');
+
+    // Para 65 Core Financing entity shift (if toggled, lease interest moves to Operating)
+    final netOpCum =
+        numAt(cum118, 'operatingCategory', 'netOperatingImpact') -
+        (_isCoreFinancingEntity ? finIntCum : 0);
+    final netOpBeg =
+        numAt(beg118, 'operatingCategory', 'netOperatingImpact') -
+        (_isCoreFinancingEntity ? finIntBeg : 0);
+    final netOpCur =
+        numAt(cur118, 'operatingCategory', 'netOperatingImpact') -
+        (_isCoreFinancingEntity ? finIntCur : 0);
+
+    final netFinCum = _isCoreFinancingEntity
+        ? finFxCum
+        : numAt(cum118, 'financingCategory', 'netFinancingImpact');
+    final netFinBeg = _isCoreFinancingEntity
+        ? finFxBeg
+        : numAt(beg118, 'financingCategory', 'netFinancingImpact');
+    final netFinCur = _isCoreFinancingEntity
+        ? finFxCur
+        : numAt(cur118, 'financingCategory', 'netFinancingImpact');
+
+    final totalPbtCum = netOpCum + netFinCum;
+    final totalPbtBeg = netOpBeg + netFinBeg;
+    final totalPbtCur = netOpCur + netFinCur;
+
+    // MPM Bridge components
+    final mpmCur = (cur118['mpmLeaseEbitdaBridge'] as Map<String, dynamic>?) ?? {};
+    final mpmCum = (cum118?['mpmLeaseEbitdaBridge'] as Map<String, dynamic>?) ?? mpmCur;
+    final mpmBeg = beg118?['mpmLeaseEbitdaBridge'] as Map<String, dynamic>?;
+    final cashRentCum = ((mpmCum['leaseCashRentPaid'] as num?) ?? 0).toDouble();
+    final cashRentBeg = ((mpmBeg?['leaseCashRentPaid'] as num?) ?? 0).toDouble();
+    final cashRentCur = ((mpmCur['leaseCashRentPaid'] as num?) ?? 0).toDouble();
+    final mpmNetCum = ((mpmCum['netOperatingProfitToPreIndAs116EbitdaAdjust'] as num?) ?? 0).toDouble();
+    final mpmNetBeg = ((mpmBeg?['netOperatingProfitToPreIndAs116EbitdaAdjust'] as num?) ?? 0).toDouble();
+    final mpmNetCur = ((mpmCur['netOperatingProfitToPreIndAs116EbitdaAdjust'] as num?) ?? 0).toDouble();
+    final mpmTaxRate = ((mpmCur['applicableTaxRatePct'] as num?) ?? 25.0).toDouble();
+    final mpmTaxCum = ((mpmCum['estimatedTaxEffectOnBridge'] as num?) ?? 0).toDouble();
+    final mpmTaxBeg = ((mpmBeg?['estimatedTaxEffectOnBridge'] as num?) ?? 0).toDouble();
+    final mpmTaxCur = ((mpmCur['estimatedTaxEffectOnBridge'] as num?) ?? 0).toDouble();
+
+    // Cash Flow components (Amended Ind AS 7 / IAS 7)
+    final cfCur = (s['cashFlowDisclosure'] as Map<String, dynamic>?) ?? {};
+    final cfPrincipal = ((cfCur['principalPaidFinancing'] as num?) ?? 0).toDouble();
+    final cfInterest = ((cfCur['interestPaidFinancing'] as num?) ?? 0).toDouble();
+    final cfTermPen = ((cfCur['terminationPenaltyPaid'] as num?) ?? 0).toDouble();
+    final cfExemptOp = ((cfCur['shortTermAndLowValueOperating'] as num?) ?? 0).toDouble();
+    final cfVarOp = ((cfCur['variableLeasePaymentsOperating'] as num?) ?? 0).toDouble();
+    final cfTotalOutflow = ((cfCur['totalCashOutflowForLeases'] as num?) ?? 0).toDouble();
+
+    final depByClass = (cur118['depreciationByAssetClass'] as List?) ?? const [];
+    final repDateDisp = formatDateStrDdMmYyyy(s['reportingDate']);
+    final startDateDisp = s['periodStartDate'] != null
+        ? formatDateStrDdMmYyyy(s['periodStartDate'])
+        : 'Inception';
+    final priorCutoff = comp['priorCutoffDate']?.toString();
+    final begDateDisp =
+        priorCutoff != null ? formatDateStrDdMmYyyy(priorCutoff) : '—';
+
+    String fmtPnl(double v) {
+      if (v.abs() < 0.005) return '—';
+      return v < 0 ? '(₹${_f(v.abs())})' : '₹${_f(v)}';
+    }
+
+    DataRow pnlRow(
+      String label,
+      double cumV,
+      double begV,
+      double curV,
+      String note, {
+      bool isHeader = false,
+      bool isSubtotal = false,
+      Color? bg,
+    }) {
+      if (isHeader) {
+        return DataRow(
+          color: WidgetStateProperty.all(bg ?? const Color(0xFFEEF2FF)),
+          cells: [
+            DataCell(
+              Text(
+                label,
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w800,
+                  color: Color(0xFF312E81),
+                ),
+              ),
+            ),
+            const DataCell(Text('')),
+            const DataCell(Text('')),
+            const DataCell(Text('')),
+            DataCell(
+              Text(
+                note,
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF4338CA),
+                ),
+              ),
+            ),
+          ],
+        );
+      }
+      final style = TextStyle(
+        fontSize: 12.5,
+        fontWeight: isSubtotal ? FontWeight.w700 : FontWeight.normal,
+        color: const Color(0xFF0F172A),
+      );
+      return DataRow(
+        color: bg != null ? WidgetStateProperty.all(bg) : null,
+        cells: [
+          DataCell(Text(label, style: style)),
+          DataCell(Text(fmtPnl(cumV), style: style)),
+          DataCell(Text(beg != null ? fmtPnl(begV) : '—', style: style)),
+          DataCell(Text(fmtPnl(curV), style: style)),
+          DataCell(
+            Text(
+              note,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: isSubtotal ? FontWeight.w600 : FontWeight.normal,
+                color: const Color(0xFF475569),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
+    final ebitdaDiffText = mpmNetCur <= 0
+        ? 'Under Ind AS 116, Operating Profit is higher than Pre-Ind AS 116 EBITDA by ₹${_f(mpmNetCur.abs())} (because ₹${_f(cashRentCur)} of cash rent is removed from Operating and replaced by ₹${_f(opDepCur)} of ROU depreciation, while ₹${_f(finIntCur)} of lease interest moves below Operating Profit into Financing).'
+        : 'For this period, Operating Profit is lower than Pre-Ind AS 116 EBITDA by ₹${_f(mpmNetCur)} after adjusting ₹${_f(opDepCur)} of ROU depreciation against ₹${_f(cashRentCur)} of contractual cash rent.';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // ── Header & Entity Classification Toggle ──────────────────────────
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFC7D2FE)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 12,
+                runSpacing: 10,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF4F46E5),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: const Text(
+                              'IND AS 118 / IFRS 18',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 0.4,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          const Text(
+                            'Financial Statement Presentation & MPM Disclosures',
+                            style: TextStyle(
+                              fontSize: 16.5,
+                              fontWeight: FontWeight.w800,
+                              color: Color(0xFF0F172A),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      const Text(
+                        'Mandatory from Apr 1, 2027 (Ind AS 118) / Jan 1, 2027 (IFRS 18) with retrospective FY 2026–27 comparatives. Expenses shown in parentheses (₹).',
+                        style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+                      ),
+                    ],
+                  ),
+                  FilterChip(
+                    selected: _isCoreFinancingEntity,
+                    label: Text(
+                      _isCoreFinancingEntity
+                          ? 'Entity: Core Financing / NBFC (Para 65)'
+                          : 'Entity: General Corporate (Standard)',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    selectedColor: const Color(0xFFEEF2FF),
+                    checkmarkColor: const Color(0xFF4F46E5),
+                    onSelected: (v) =>
+                        setState(() => _isCoreFinancingEntity = v),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+
+              // 4 Executive KPI Cards for instant understanding
+              ResponsiveGrid(
+                desktopCols: 4,
+                tabletCols: 2,
+                mobileCols: 1,
+                spacing: 12,
+                runSpacing: 12,
+                children: [
+                  _sc(
+                    'Operating Category Impact',
+                    fmtPnl(netOpCur),
+                    const Color(0xFF4F46E5),
+                  ),
+                  _sc(
+                    'Financing Category Impact',
+                    fmtPnl(netFinCur),
+                    const Color(0xFFD97706),
+                  ),
+                  _sc(
+                    'Total Lease PBT Impact',
+                    fmtPnl(totalPbtCur),
+                    const Color(0xFF0F172A),
+                  ),
+                  _sc(
+                    'MPM EBITDA Bridge (Net)',
+                    fmtPnl(mpmNetCur),
+                    const Color(0xFF059669),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 18),
+
+        // ── SECTION A: Statement of Profit or Loss Category Classification ──
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFE2E8F0)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'A. Statement of Profit or Loss — Lease Category Classification',
+                style: TextStyle(
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF0F172A),
+                ),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Splits every lease P&L item into the mandatory Ind AS 118 / IFRS 18 categories (Operating, Investing, Financing). Operating + Investing + Financing equals total lease impact on Profit Before Tax.',
+                style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+              ),
+              const SizedBox(height: 14),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: DataTable(
+                  headingRowColor: WidgetStateProperty.all(
+                    const Color(0xFF0F172A),
+                  ),
+                  headingTextStyle: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12.5,
+                  ),
+                  dataRowMinHeight: 38,
+                  dataRowMaxHeight: 46,
+                  columns: [
+                    const DataColumn(
+                      label: Text('Statement of Profit or Loss Line Item'),
+                    ),
+                    DataColumn(
+                      label: Text('Cumulative\n(→ $repDateDisp)'),
+                      numeric: true,
+                    ),
+                    DataColumn(
+                      label: Text('Beginning\n(→ $begDateDisp)'),
+                      numeric: true,
+                    ),
+                    DataColumn(
+                      label: Text('Current Period\n($startDateDisp → $repDateDisp)'),
+                      numeric: true,
+                    ),
+                    const DataColumn(label: Text('Ind AS 118 / IFRS 18 Rule')),
+                  ],
+                  rows: [
+                    pnlRow(
+                      '1. OPERATING CATEGORY',
+                      0,
+                      0,
+                      0,
+                      'Para 52 & 83 — Main business operations',
+                      isHeader: true,
+                    ),
+                    pnlRow(
+                      '   Depreciation of Right-of-Use (ROU) Assets',
+                      -opDepCum,
+                      -opDepBeg,
+                      -opDepCur,
+                      'Operating expense (disaggregated by nature below)',
+                    ),
+                    if ((opStCum + opStCur).abs() > 0.01)
+                      pnlRow(
+                        '   Short-Term Lease Expense (Ind AS 116.5)',
+                        -opStCum,
+                        -opStBeg,
+                        -opStCur,
+                        'Operating expense (straight-line exempt)',
+                      ),
+                    if ((opLvCum + opLvCur).abs() > 0.01)
+                      pnlRow(
+                        '   Low-Value Asset Lease Expense (Ind AS 116.5)',
+                        -opLvCum,
+                        -opLvBeg,
+                        -opLvCur,
+                        'Operating expense (straight-line exempt)',
+                      ),
+                    if ((opVarCum + opVarCur).abs() > 0.01)
+                      pnlRow(
+                        '   Variable Lease Payments Expense',
+                        -opVarCum,
+                        -opVarBeg,
+                        -opVarCur,
+                        'Operating expense (Ind AS 116.53(e))',
+                      ),
+                    if ((opModCum + opModCur).abs() > 0.01)
+                      pnlRow(
+                        '   Gain / (Loss) on Lease Modifications',
+                        opModCum,
+                        opModBeg,
+                        opModCur,
+                        'Operating — operational contract remeasurement',
+                      ),
+                    if ((opTermCum + opTermCur).abs() > 0.01)
+                      pnlRow(
+                        '   Gain / (Loss) on Early Lease Terminations',
+                        opTermCum,
+                        opTermBeg,
+                        opTermCur,
+                        'Operating — operational ROU/Liability exit',
+                      ),
+                    if ((opSubCum + opSubCur).abs() > 0.01)
+                      pnlRow(
+                        '   Sublease Income (Operating & Finance)',
+                        opSubCum,
+                        opSubBeg,
+                        opSubCur,
+                        'Operating (head-lease interest stays in Financing)',
+                      ),
+                    if (_isCoreFinancingEntity)
+                      pnlRow(
+                        '   Interest Expense on Lease Liabilities (Para 65)',
+                        -finIntCum,
+                        -finIntBeg,
+                        -finIntCur,
+                        'Shifted to Operating for Core Financing / NBFCs',
+                      ),
+                    pnlRow(
+                      'Subtotal — Net Lease Impact in OPERATING PROFIT',
+                      netOpCum,
+                      netOpBeg,
+                      netOpCur,
+                      'Included in mandatory Operating Profit subtotal',
+                      isSubtotal: true,
+                      bg: const Color(0xFFF8FAFC),
+                    ),
+                    pnlRow(
+                      '2. INVESTING CATEGORY',
+                      0,
+                      0,
+                      0,
+                      'Para 53 — Standalone financial assets',
+                      isHeader: true,
+                      bg: const Color(0xFFF1F5F9),
+                    ),
+                    pnlRow(
+                      '   Interest Income on Security Deposits (Ind AS 109)',
+                      0,
+                      0,
+                      0,
+                      'Investing (see Deposit Unwinding in Amortisation)',
+                    ),
+                    pnlRow(
+                      '3. FINANCING CATEGORY',
+                      0,
+                      0,
+                      0,
+                      'Para 60–61 & B65 — Type-2 Liability Interest',
+                      isHeader: true,
+                      bg: const Color(0xFFFFFBEB),
+                    ),
+                    if (!_isCoreFinancingEntity)
+                      pnlRow(
+                        '   Interest Expense on Lease Liabilities',
+                        -finIntCum,
+                        -finIntBeg,
+                        -finIntCur,
+                        'Mandatory Financing (no offset vs sublease income)',
+                      ),
+                    if ((finFxCum + finFxCur).abs() > 0.01)
+                      pnlRow(
+                        '   FX Gain / (Loss) on Lease Liabilities',
+                        finFxCum,
+                        finFxBeg,
+                        finFxCur,
+                        'Follows underlying liability category (Para B65)',
+                      ),
+                    pnlRow(
+                      'Subtotal — Net Lease Impact in FINANCING CATEGORY',
+                      netFinCum,
+                      netFinBeg,
+                      netFinCur,
+                      'Presented below Operating Profit',
+                      isSubtotal: true,
+                      bg: const Color(0xFFFFFBEB),
+                    ),
+                    pnlRow(
+                      'TOTAL LEASE IMPACT ON PROFIT BEFORE TAX (1 + 2 + 3)',
+                      totalPbtCum,
+                      totalPbtBeg,
+                      totalPbtCur,
+                      'Reconciles 100% to Ind AS 116 P&L Note',
+                      isSubtotal: true,
+                      bg: const Color(0xFFEEF2FF),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 18),
+
+        // ── SECTION B: Audited MPM Reconciliation Bridge (Para 121–125) ────
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: const Color(0xFFE2E8F0)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'B. Audited MPM Reconciliation — Operating Profit to Pre-Ind AS 116 EBITDA (Para 121–125)',
+                style: TextStyle(
+                  fontSize: 15.5,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF0F172A),
+                ),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'Required in a single audited footnote whenever management reports "Pre-Ind AS 116 EBITDA" or "Adjusted EBITDA" in investor decks or press releases.',
+                style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+              ),
+              const SizedBox(height: 12),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFECFDF5),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0xFFA7F3D0)),
+                ),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Icon(
+                      Icons.lightbulb_outline,
+                      size: 17,
+                      color: Color(0xFF047857),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        ebitdaDiffText,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: Color(0xFF065F46),
+                          height: 1.45,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 14),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: DataTable(
+                  headingRowColor: WidgetStateProperty.all(
+                    const Color(0xFF312E81),
+                  ),
+                  headingTextStyle: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 12.5,
+                  ),
+                  dataRowMinHeight: 38,
+                  dataRowMaxHeight: 46,
+                  columns: const [
+                    DataColumn(label: Text('MPM Reconciling Step')),
+                    DataColumn(label: Text('Cumulative'), numeric: true),
+                    DataColumn(label: Text('Beginning'), numeric: true),
+                    DataColumn(label: Text('Current Period'), numeric: true),
+                    DataColumn(label: Text('Explanation')),
+                  ],
+                  rows: [
+                    pnlRow(
+                      '(+) Add Back: ROU Asset Depreciation',
+                      opDepCum,
+                      opDepBeg,
+                      opDepCur,
+                      'Reverses non-cash Ind AS 116 depreciation in Operating Profit',
+                    ),
+                    if ((opModCum + opTermCum + opModCur + opTermCur).abs() > 0.01)
+                      pnlRow(
+                        '(-)/(+) Reverse: Non-Cash Mod & Term (Gain) / Loss',
+                        -(opModCum + opTermCum),
+                        -(opModBeg + opTermBeg),
+                        -(opModCur + opTermCur),
+                        'Eliminates non-cash derecognition / modification P&L',
+                      ),
+                    pnlRow(
+                      '(-) Less: Contractual Cash Rent Paid (Capitalised Leases)',
+                      -cashRentCum,
+                      -cashRentBeg,
+                      -cashRentCur,
+                      'Deducts actual lease cash rent (Principal + Interest)',
+                    ),
+                    pnlRow(
+                      '(=) Net Lease Adjustment (Operating Profit → Pre-Ind AS 116 EBITDA)',
+                      mpmNetCum,
+                      mpmNetBeg,
+                      mpmNetCur,
+                      'Add to Ind AS 118 Operating Profit to derive Pre-Ind AS 116 EBITDA',
+                      isSubtotal: true,
+                      bg: const Color(0xFFEEF2FF),
+                    ),
+                    pnlRow(
+                      'Memo: Income Tax Effect on Bridge (${mpmTaxRate.toStringAsFixed(1)}%)',
+                      mpmTaxCum,
+                      mpmTaxBeg,
+                      mpmTaxCur,
+                      'Mandatory tax effect disclosure per Para 123(c)',
+                    ),
+                    if ((opStCur + opLvCur + opVarCur).abs() > 0.01)
+                      pnlRow(
+                        'Memo: Short-Term, Low-Value & Variable Rent (No Adj.)',
+                        opStCum + opLvCum + opVarCum,
+                        opStBeg + opLvBeg + opVarBeg,
+                        opStCur + opLvCur + opVarCur,
+                        'Already expensed in both Operating Profit & Pre-Ind AS 116 EBITDA',
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 18),
+
+        // ── SECTION C & D: Amended Ind AS 7 Cash Flows + Para 83 Nature Disaggregation
+        ResponsiveGrid(
+          desktopCols: 2,
+          tabletCols: 1,
+          mobileCols: 1,
+          spacing: 18,
+          runSpacing: 18,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'C. Amended Ind AS 7 / IAS 7 Cash Flow Map',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Indirect Cash Flows must now start from Operating Profit (not PBT), and Lease Interest Paid is mandatorily a Financing outflow.',
+                    style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                  ),
+                  const SizedBox(height: 12),
+                  DataTable(
+                    headingRowHeight: 36,
+                    dataRowMinHeight: 36,
+                    dataRowMaxHeight: 42,
+                    columnSpacing: 16,
+                    columns: const [
+                      DataColumn(label: Text('Cash Flow Line')),
+                      DataColumn(label: Text('Category')),
+                      DataColumn(label: Text('Current Period'), numeric: true),
+                    ],
+                    rows: [
+                      DataRow(cells: [
+                        const DataCell(Text('Lease Principal Repaid', style: TextStyle(fontSize: 12.5))),
+                        const DataCell(Text('Financing', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFFD97706)))),
+                        DataCell(Text('₹${_f(cfPrincipal)}', style: const TextStyle(fontSize: 12.5))),
+                      ]),
+                      DataRow(cells: [
+                        const DataCell(Text('Lease Interest Paid', style: TextStyle(fontSize: 12.5))),
+                        DataCell(Text(
+                          _isCoreFinancingEntity ? 'Operating (Para 65)' : 'Financing (Mandatory)',
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFFD97706)),
+                        )),
+                        DataCell(Text('₹${_f(cfInterest)}', style: const TextStyle(fontSize: 12.5))),
+                      ]),
+                      if (cfTermPen > 0.01)
+                        DataRow(cells: [
+                          const DataCell(Text('Termination Penalty Paid', style: TextStyle(fontSize: 12.5))),
+                          const DataCell(Text('Financing', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFFD97706)))),
+                          DataCell(Text('₹${_f(cfTermPen)}', style: const TextStyle(fontSize: 12.5))),
+                        ]),
+                      DataRow(cells: [
+                        const DataCell(Text('Short-Term / Low-Value / Variable', style: TextStyle(fontSize: 12.5))),
+                        const DataCell(Text('Operating', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Color(0xFF4F46E5)))),
+                        DataCell(Text('₹${_f(cfExemptOp + cfVarOp)}', style: const TextStyle(fontSize: 12.5))),
+                      ]),
+                      DataRow(
+                        color: WidgetStateProperty.all(const Color(0xFFF8FAFC)),
+                        cells: [
+                          const DataCell(Text('Total Cash Outflow (Ind AS 116.53(g))', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold))),
+                          const DataCell(Text('')),
+                          DataCell(Text('₹${_f(cfTotalOutflow)}', style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold))),
+                        ],
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'D. ROU Depreciation by Nature (Para 83)',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  const Text(
+                    'Mandatory note disaggregating total depreciation by nature when the Statement of P&L presents operating expenses by function.',
+                    style: TextStyle(fontSize: 12, color: Color(0xFF64748B)),
+                  ),
+                  const SizedBox(height: 12),
+                  DataTable(
+                    headingRowHeight: 36,
+                    dataRowMinHeight: 36,
+                    dataRowMaxHeight: 42,
+                    columns: const [
+                      DataColumn(label: Text('ROU Asset Class')),
+                      DataColumn(label: Text('Current Period Dep.'), numeric: true),
+                    ],
+                    rows: [
+                      ...depByClass.map((e) {
+                        final val = ((e['depreciationForPeriod'] as num?) ?? 0).toDouble();
+                        return DataRow(cells: [
+                          DataCell(Text(e['assetClass']?.toString() ?? 'OTHER', style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500))),
+                          DataCell(Text('₹${_f(val)}', style: const TextStyle(fontSize: 12.5))),
+                        ]);
+                      }),
+                      DataRow(
+                        color: WidgetStateProperty.all(const Color(0xFFF8FAFC)),
+                        cells: [
+                          const DataCell(Text('Total ROU Depreciation (Operating)', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold))),
+                          DataCell(Text('₹${_f(opDepCur)}', style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold))),
+                        ],
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ],
     );
   }
 

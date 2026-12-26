@@ -1,16 +1,21 @@
-# Render Blueprint — 1-click Backend API + Managed PostgreSQL deployment
+# Render Blueprint — Horizontal Load-Balanced Backend API + Managed PostgreSQL
 services:
   - type: web
     name: fintools-indas116-api
     runtime: docker
     rootDir: backend
     dockerfilePath: ./Dockerfile
-    plan: starter
+    plan: standard
+    numInstances: 2
     region: singapore
-    healthCheckPath: /health
+    healthCheckPath: /api/ready
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_OPTIONS
+        value: --max-old-space-size=1024
+      - key: SHUTDOWN_DRAIN_MS
+        value: "3000"
       - key: DATABASE_URL
         fromDatabase:
           name: fintools-postgres

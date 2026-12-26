@@ -630,6 +630,39 @@ class _AdvancedLeasesPageState extends ConsumerState<AdvancedLeasesPage> {
                 : 'OPERATING SUBLEASE — Keep ROU & Recognise Rent Income',
             subtitle: (r['classificationReason'] ?? '').toString(),
           ),
+          if (isFinance) ...[
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF0FDFA),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: const Color(0xFF5EEAD4)),
+              ),
+              child: const Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    Icons.info_outline,
+                    size: 17,
+                    color: Color(0xFF0F766E),
+                  ),
+                  SizedBox(width: 9),
+                  Expanded(
+                    child: Text(
+                      'Ind AS 118 / IFRS 18 Presentation Alert: Finance sublease interest income is classified in the Operating category, whereas interest expense on your head-lease liability MUST remain in the Financing category (no offset exception permitted).',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFF134E4A),
+                        height: 1.45,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           ResponsiveGrid(
             desktopCols: 3,
@@ -848,7 +881,10 @@ class _AdvancedLeasesPageState extends ConsumerState<AdvancedLeasesPage> {
   }
 
   Widget _buildSlbResult(Map<String, dynamic> r) {
-    final isSale = r['accountingTreatment'] != 'FAILED_SALE_FINANCING';
+    final treatment = r['accountingTreatment']?.toString() ?? '';
+    final isSale =
+        treatment != 'FINANCING_TRANSACTION_INDAS109' &&
+        treatment != 'FAILED_SALE_FINANCING';
     final jes = (r['journalEntries'] as List?) ?? const [];
 
     return _card(

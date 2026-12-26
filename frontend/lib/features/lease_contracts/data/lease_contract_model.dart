@@ -99,6 +99,7 @@ class LeaseContractModel {
   final DateTime? terminationDate;
   final String? terminationReason;
   final double? terminationGainLoss;
+  final double? terminationPenalty;
   final List<Map<String, dynamic>>? terminationJournalEntries;
 
   // Schedules & GL Vouchers
@@ -166,6 +167,7 @@ class LeaseContractModel {
     this.terminationDate,
     this.terminationReason,
     this.terminationGainLoss,
+    this.terminationPenalty,
     this.terminationJournalEntries,
     required this.schedule,
     this.securityDepositSchedule = const [],
@@ -244,6 +246,7 @@ class LeaseContractModel {
     DateTime? terminationDate,
     String? terminationReason,
     double? terminationGainLoss,
+    double? terminationPenalty,
     List<Map<String, dynamic>>? terminationJournalEntries,
     List<Map<String, dynamic>>? schedule,
     List<Map<String, dynamic>>? securityDepositSchedule,
@@ -318,6 +321,7 @@ class LeaseContractModel {
       terminationDate: terminationDate ?? this.terminationDate,
       terminationReason: terminationReason ?? this.terminationReason,
       terminationGainLoss: terminationGainLoss ?? this.terminationGainLoss,
+      terminationPenalty: terminationPenalty ?? this.terminationPenalty,
       terminationJournalEntries:
           terminationJournalEntries ?? this.terminationJournalEntries,
       schedule: schedule ?? this.schedule,
@@ -368,6 +372,7 @@ class LeaseContractModel {
       'terminationDate': terminationDate!.toIso8601String().split('T')[0],
     if (terminationReason != null) 'terminationReason': terminationReason,
     if (terminationGainLoss != null) 'terminationGainLoss': terminationGainLoss,
+    if (terminationPenalty != null) 'terminationPenalty': terminationPenalty,
     'isExempt': isExempt,
     'exemptionType': exemptionType,
     'schedule': schedule,
@@ -410,6 +415,7 @@ class LeaseContractModel {
     'terminationDate': terminationDate?.toIso8601String(),
     'terminationReason': terminationReason,
     'terminationGainLoss': terminationGainLoss,
+    'terminationPenalty': terminationPenalty,
     'terminationJournalEntries': terminationJournalEntries,
     'securityDepositSchedule': securityDepositSchedule,
     'restorationSchedule': restorationSchedule,
@@ -499,6 +505,7 @@ class LeaseContractModel {
           : null,
       terminationReason: j['terminationReason']?.toString(),
       terminationGainLoss: (j['terminationGainLoss'] as num?)?.toDouble(),
+      terminationPenalty: (j['terminationPenalty'] as num?)?.toDouble(),
       terminationJournalEntries: j['terminationJournalEntries'] is List
           ? (j['terminationJournalEntries'] as List)
                 .map((e) => Map<String, dynamic>.from(e as Map))
@@ -543,6 +550,7 @@ class LeaseModificationRecord {
   final double rouAdjustment;
   final double previousIBR;
   final double newIBR;
+  final double gainLoss;
   final String reason;
 
   const LeaseModificationRecord({
@@ -553,6 +561,7 @@ class LeaseModificationRecord {
     required this.rouAdjustment,
     required this.previousIBR,
     required this.newIBR,
+    this.gainLoss = 0.0,
     this.reason = '',
   });
 
@@ -564,6 +573,7 @@ class LeaseModificationRecord {
     'rouAdjustment': rouAdjustment,
     'previousIBR': previousIBR,
     'newIBR': newIBR,
+    'gainLoss': gainLoss,
     'reason': reason,
   };
 
@@ -578,6 +588,7 @@ class LeaseModificationRecord {
       rouAdjustment: ((j['rouAdjustment'] as num?) ?? 0).toDouble(),
       previousIBR: ((j['previousIBR'] as num?) ?? 0).toDouble(),
       newIBR: ((j['newIBR'] as num?) ?? 0).toDouble(),
+      gainLoss: ((j['gainLoss'] ?? j['totalGainLossPnl'] as num?) ?? 0).toDouble(),
       reason: j['reason']?.toString() ?? '',
     );
   }

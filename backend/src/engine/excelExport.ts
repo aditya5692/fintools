@@ -24,6 +24,8 @@ interface ScheduleRow {
     isModificationPoint?: boolean;
     isTerminationRow?: boolean;
     exchangeDifference?: number;
+    isExemptExpense?: boolean;
+    straightLineExpense?: number;
 }
 
 export interface ModificationHistoryEntry {
@@ -65,6 +67,8 @@ export interface ExcelExportOptions {
     taxRate?: number;
     periodStartDate?: string; // ISO string or 'ALL'
     reportingDate?: string;   // ISO string
+    isExempt?: boolean;
+    exemptionType?: 'NONE' | 'SHORT_TERM' | 'LOW_VALUE';
     modificationHistory?: ModificationHistoryEntry[];
 }
 
@@ -311,11 +315,68 @@ export async function generateLeaseExcel(opts: ExcelExportOptions): Promise<Uint
         }
     }
 
-    // ---------- Sheet 2: Amortisation Schedule (Pure Columns + Dedicated Remeasurement Columns) ----------
+    const isSingleExempt =
+        Boolean(opts.isExempt) ||
+        (opts.schedule.length > 0 && Boolean(opts.schedule[0].isExemptExpense));
+
+    // ---------- Sheet 2: Amortisation / Exempt Straight-Line Schedule ----------
     const scheduleSheet = workbook.addWorksheet('Amortisation Schedule', {
-        properties: { tabColor: { argb: 'FF10B981' } },
+        properties: { tabColor: { argb: isSingleExempt ? 'FF7C3AED' : 'FF10B981' } },
         pageSetup: CLEAN_PAGE_SETUP,
     });
+
+    if (isSingleExempt) {
+        const exLabel = opts.exemptionType === 'LOW_VALUE'
+            ? 'Low-Value Asset Exemption (Ind AS 116.5(b))'
+            : 'Short-Term Lease Exemption (Ind AS 116.5(a))';
+        scheduleSheet.columns = [
+            { header: 'Period', key: 'period', width: 10 },
+            { header: 'Date', key: 'date', width: 14 },
+            { header: 'Scheduled Cash Payment', key: 'payment', width: 22 },
+            { header: 'Straight-Line Expense (P&L)', key: 'expense', width: 24 },
+            { header: 'Periodic Prepaid / (Accrued)', key: 'diff', width: 24 },
+            { header: 'Cumulative Prepaid / (Accrued)', key: 'cum', width: 26 },
+            { header: 'Exemption Basis', key: 'basis', width: 42 },
+        ];
+        scheduleSheet.getRow(1).eachCell(cell => {
+            cell.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4C1D95' } };
+        });
+        if (opts.schedule.length > 0) {
+            const lastExRow = opts.schedule.length + 1;
+            let runningCum = 0;
+            const totalPayEx = opts.schedule.reduce((s, r) => s + safeNum(r.payment), 0);
+            const slVal = Number((totalPayEx / opts.schedule.length).toFixed(4));
+            opts.schedule.forEach((row, idx) => {
+                const pay = safeNum(row.payment);
+                const exp = row.straightLineExpense != null ? safeNum(row.straightLineExpense) : slVal;
+                const diff = pay - exp;
+                runningCum += diff;
+                const added = scheduleSheet.addRow({
+                    period: safeNum(row.period),
+                    date: row.date ? formatDdMmYyyy(row.date) : '',
+                    payment: pay,
+                    expense: null,
+                    diff: null,
+                    cum: null,
+                    basis: exLabel,
+                });
+                const r = added.number;
+                scheduleSheet.getCell(`D${r}`).value = {
+                    formula: `SUM($C$2:$C$${lastExRow})/COUNTA($A$2:$A$${lastExRow})`,
+                    result: Number(exp.toFixed(2)),
+                } as any;
+                scheduleSheet.getCell(`E${r}`).value = { formula: `C${r}-D${r}`, result: Number(diff.toFixed(2)) } as any;
+                scheduleSheet.getCell(`F${r}`).value = idx === 0
+                    ? ({ formula: `E${r}`, result: Number(runningCum.toFixed(2)) } as any)
+                    : ({ formula: `F${r - 1}+E${r}`, result: Number(runningCum.toFixed(2)) } as any);
+            });
+            ['C', 'D', 'E', 'F'].forEach(col => { scheduleSheet.getColumn(col).numFmt = '#,##0.00'; });
+        }
+        applyWorkbookTypographyAndGridlines(workbook, new Map());
+        const buffer = await workbook.xlsx.writeBuffer();
+        return new Uint8Array(buffer);
+    }
 
     if (hasAnyScheduleMod) {
         scheduleSheet.columns = [
@@ -1034,13 +1095,19 @@ const ACCT_NUM_FMT = '_(* #,##0_);_(* (#,##0);_(* "-"??_);_(@_)';
 const DISC_NUM_FMT = '_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_)';
 
 export async function generatePortfolioExcel(opts: PortfolioExportOptions): Promise<Uint8Array> {
-    if (opts.leases.length > 200) {
-        throw new Error(`Portfolio export supports at most 200 leases. Received ${opts.leases.length}.`);
+    if (opts.leases.length > 5000) {
+        throw new Error(`Portfolio export supports at most 5,000 leases. Received ${opts.leases.length}.`);
     }
     // Match reporting.ts: exclude DRAFT leases from statutory reporting & workbook (unless all leases are DRAFT)
     const nonDraftLeases = opts.leases.filter(l => l.status !== 'DRAFT');
     const exportLeases = nonDraftLeases.length > 0 ? nonDraftLeases : opts.leases;
     opts = { ...opts, leases: exportLeases };
+
+    // Enterprise Compact Mode (> 150 leases): avoids Excel sheet-count / memory walls by
+    // generating Lead Sheet, Disclosures (Ind AS 116), and a unified All_Lease_Schedules sheet
+    if (opts.leases.length > 150) {
+        return generateCompactEnterprisePortfolioExcel(opts);
+    }
     const workbook = new ExcelJS.Workbook();
     workbook.creator = 'Fintools — Ind AS 116 / IFRS 16 Portfolio Engine';
     workbook.created = new Date();
@@ -1149,7 +1216,8 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         closingRou: number;
         liabDerec: number;
         rouDerec: number;
-        refs: Array<{ escapedTab: string; row: number }>;
+        openRefs: Array<{ escapedTab: string; row: number }>;
+        closeRefs: Array<{ escapedTab: string; row: number }>;
         nonTermRefs: Array<{ escapedTab: string; row: number }>;
         termRefs: Array<{ escapedTab: string; row: number; title: string; liab: number; rou: number; penalty: number }>;
     }>();
@@ -1172,16 +1240,22 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         }
         const escapedTab = tabName.replace(/'/g, "''");
         const leadRateRef = `'Lead Sheet'!$G$${leadRowNum}`;
-        const leaseHasTerm = Array.isArray(lease.schedule) && lease.schedule.some(r => r.isTerminationRow === true);
-        const leaseHasMod = Array.isArray(lease.modificationHistory) && lease.modificationHistory.length > 0;
-        const leaseTabColor = leaseHasTerm ? 'FFDC2626' : (leaseHasMod ? 'FFD97706' : 'FF10B981');
+        const scheduleRows = Array.isArray(lease.schedule) ? lease.schedule : [];
+        const leaseIsExempt = Boolean(lease.isExempt) || (scheduleRows.length > 0 && Boolean(scheduleRows[0].isExemptExpense));
+        const leaseHasTerm = !leaseIsExempt && scheduleRows.some(r => r.isTerminationRow === true);
+        const leaseHasMod = !leaseIsExempt && Array.isArray(lease.modificationHistory) && lease.modificationHistory.length > 0;
+        const leaseTabColor = leaseIsExempt
+            ? 'FF7C3AED'
+            : (leaseHasTerm ? 'FFDC2626' : (leaseHasMod ? 'FFD97706' : 'FF10B981'));
 
         const scheduleSheet = workbook.addWorksheet(tabName, {
             properties: { tabColor: { argb: leaseTabColor } },
             pageSetup: CLEAN_PAGE_SETUP,
         });
-        writeSheetBanner(scheduleSheet, `Lease working - ${tabName}`);
-        const leaseWidths = [3, 17, 15, 20, 18, 20, 20, 20, 20, 18, 20];
+        writeSheetBanner(scheduleSheet, leaseIsExempt ? `Exempt Lease Working (Ind AS 116.5-6) - ${tabName}` : `Lease working - ${tabName}`);
+        const leaseWidths = leaseIsExempt
+            ? [3, 17, 15, 22, 24, 24, 26, 40]
+            : [3, 17, 15, 20, 18, 20, 20, 20, 20, 18, 20];
         leaseWidths.forEach((w, idx) => { scheduleSheet.getColumn(idx + 1).width = w; });
 
         const paymentFrequency = lease.paymentFrequency || 'MONTHLY';
@@ -1190,10 +1264,165 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         const periodsPerYear = FREQ_MAP[paymentFrequency] || 12;
         const periodicRate = computePeriodicRate(lease.discountRate, periodsPerYear, ibrType);
         const rateNum = periodicRate.toNumber();
-        const scheduleRows = Array.isArray(lease.schedule) ? lease.schedule : [];
         const commDate = lease.commencementDate ? parseIsoDateUTC(lease.commencementDate) : null;
-        const firstRowAdvDay0 = detectAdvanceDay0Row(scheduleRows[0], 0, paymentTiming);
+        const firstRowAdvDay0 = !leaseIsExempt && detectAdvanceDay0Row(scheduleRows[0], 0, paymentTiming);
         const day0Amt = firstRowAdvDay0 ? safeNum(scheduleRows[0]?.payment) : 0;
+
+        if (leaseIsExempt) {
+            const exType = lease.exemptionType === 'LOW_VALUE' ? 'LOW_VALUE' : 'SHORT_TERM';
+            const exTitle = exType === 'LOW_VALUE'
+                ? 'LOW-VALUE ASSET EXEMPTION (Ind AS 116.5(b))'
+                : 'SHORT-TERM LEASE EXEMPTION (Ind AS 116.5(a))';
+            const exBasisLabel = exType === 'LOW_VALUE'
+                ? 'Low-Value Asset — Straight-Line P&L (116.6)'
+                : 'Short-Term Lease — Straight-Line P&L (116.6)';
+
+            // Summary of Exempt Lease Terms (Rows 4–7, Col B..H)
+            scheduleSheet.mergeCells('B4:H4');
+            scheduleSheet.getCell('B4').value = `Summary of Exempt Lease Terms — ${exTitle}`;
+            scheduleSheet.getCell('B4').font = { bold: true, color: { argb: 'FF4C1D95' } };
+            scheduleSheet.getCell('B4').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF5F3FF' } };
+
+            scheduleSheet.getCell('B5').value = 'Contract Title';
+            scheduleSheet.getCell('B5').font = { bold: true, color: { argb: 'FF475569' } };
+            scheduleSheet.mergeCells('C5:D5');
+            scheduleSheet.getCell('C5').value = safeTitle;
+            scheduleSheet.getCell('E5').value = 'Lease ID / Scope';
+            scheduleSheet.getCell('E5').font = { bold: true, color: { argb: 'FF475569' } };
+            scheduleSheet.getCell('F5').value = `${leaseIdSafe} (${lease.scope || 'OTHER'})`;
+            scheduleSheet.getCell('G5').value = 'Recognition Basis';
+            scheduleSheet.getCell('G5').font = { bold: true, color: { argb: 'FF475569' } };
+            scheduleSheet.getCell('H5').value = 'Off-Balance Sheet (Zero ROU / Zero Liability)';
+
+            scheduleSheet.getCell('B6').value = 'Commencement';
+            scheduleSheet.getCell('B6').font = { bold: true, color: { argb: 'FF475569' } };
+            scheduleSheet.getCell('C6').value = commDate ? formatDdMmYyyy(commDate) : 'N/A';
+            scheduleSheet.getCell('D6').value = `${lease.termMonths} months`;
+            scheduleSheet.getCell('E6').value = 'Frequency / Timing';
+            scheduleSheet.getCell('E6').font = { bold: true, color: { argb: 'FF475569' } };
+            scheduleSheet.getCell('F6').value = `${paymentFrequency} / ${paymentTiming}`;
+            scheduleSheet.getCell('G6').value = 'Discounting (IBR)';
+            scheduleSheet.getCell('G6').font = { bold: true, color: { argb: 'FF475569' } };
+            scheduleSheet.getCell('H6').value = 'N/A — Straight-Line Expense (Ind AS 116.6)';
+
+            scheduleSheet.getCell('B7').value = 'Base Payment';
+            scheduleSheet.getCell('B7').font = { bold: true, color: { argb: 'FF475569' } };
+            scheduleSheet.getCell('C7').value = safeNum(lease.monthlyPayment);
+            scheduleSheet.getCell('C7').numFmt = DISC_NUM_FMT;
+            scheduleSheet.getCell('D7').value = 'Initial Liab / ROU';
+            scheduleSheet.getCell('D7').font = { bold: true, color: { argb: 'FF475569' } };
+            scheduleSheet.getCell('E7').value = 0;
+            scheduleSheet.getCell('E7').numFmt = DISC_NUM_FMT;
+            scheduleSheet.getCell('F7').value = 'Exemption Class';
+            scheduleSheet.getCell('F7').font = { bold: true, color: { argb: 'FF475569' } };
+            scheduleSheet.mergeCells('G7:H7');
+            scheduleSheet.getCell('G7').value = exTitle;
+
+            // Row 9 Group Header & Row 10 Column Headers (B..H)
+            scheduleSheet.getCell('B9').value = 'Exempt Working';
+            scheduleSheet.getCell('B9').font = { bold: true, color: { argb: 'FF4C1D95' } };
+            scheduleSheet.mergeCells('D9:H9');
+            scheduleSheet.getCell('D9').value = 'Straight-Line Operating Lease Expense & Prepaid / (Accrued) Rent (Ind AS 116.6)';
+            styleHeaderRow(scheduleSheet, 9, 4, 8, 'FF4C1D95');
+            scheduleSheet.getCell('D9').alignment = { horizontal: 'center', vertical: 'middle' };
+
+            const exHeaders = [
+                'Period', 'Date', 'Scheduled Cash Payment', 'Straight-Line Expense (P&L)',
+                'Periodic Prepaid / (Accrued)', 'Cumulative Prepaid / (Accrued)', 'Accounting Basis',
+            ];
+            exHeaders.forEach((h, idx) => { scheduleSheet.getRow(10).getCell(idx + 2).value = h; });
+            styleHeaderRow(scheduleSheet, 10, 2, 8, 'FF4C1D95');
+
+            const lastExRow = SCHED_START_ROW + scheduleRows.length - 1;
+            const totalExCash = scheduleRows.reduce((s, r) => s + safeNum(r.payment), 0);
+            const fallbackSl = scheduleRows.length > 0 ? totalExCash / scheduleRows.length : 0;
+            let runningPrepaid = 0;
+
+            scheduleRows.forEach((row, index) => {
+                const excelRow = index + SCHED_START_ROW;
+                const pay = safeNum(row.payment);
+                const slExp = row.straightLineExpense != null ? safeNum(row.straightLineExpense) : fallbackSl;
+                const diff = pay - slExp;
+                runningPrepaid += diff;
+
+                const rObj = scheduleSheet.getRow(excelRow);
+                rObj.getCell(2).value = row.period;
+                rObj.getCell(3).value = row.date ? formatDdMmYyyy(row.date) : '';
+                rObj.getCell(4).value = pay;
+                rObj.getCell(5).value = {
+                    formula: `SUM($D$${SCHED_START_ROW}:$D$${lastExRow})/COUNTA($B$${SCHED_START_ROW}:$B$${lastExRow})`,
+                    result: Number(slExp.toFixed(2)),
+                } as any;
+                rObj.getCell(6).value = { formula: `D${excelRow}-E${excelRow}`, result: Number(diff.toFixed(2)) } as any;
+                rObj.getCell(7).value = index === 0
+                    ? ({ formula: `F${excelRow}`, result: Number(runningPrepaid.toFixed(2)) } as any)
+                    : ({ formula: `G${excelRow - 1}+F${excelRow}`, result: Number(runningPrepaid.toFixed(2)) } as any);
+                rObj.getCell(8).value = exBasisLabel;
+                for (let c = 4; c <= 7; c++) rObj.getCell(c).numFmt = DISC_NUM_FMT;
+            });
+
+            const exTotRowNum = lastExRow + 1;
+            if (scheduleRows.length > 0) {
+                const totR = scheduleSheet.getRow(exTotRowNum);
+                totR.getCell(2).value = 'TOTAL';
+                totR.getCell(3).value = `${scheduleRows.length} periods`;
+                totR.getCell(4).value = { formula: `SUM(D${SCHED_START_ROW}:D${lastExRow})`, result: Number(totalExCash.toFixed(2)) } as any;
+                totR.getCell(5).value = { formula: `SUM(E${SCHED_START_ROW}:E${lastExRow})`, result: Number(totalExCash.toFixed(2)) } as any;
+                totR.getCell(6).value = { formula: `SUM(F${SCHED_START_ROW}:F${lastExRow})`, result: 0 } as any;
+                totR.getCell(7).value = { formula: `G${lastExRow}`, result: 0 } as any;
+                totR.getCell(8).value = 'Total Cash Outflow = Total Straight-Line P&L Expense';
+                for (let c = 2; c <= 8; c++) {
+                    totR.getCell(c).font = { name: FONT_NAME, size: 10, bold: true };
+                    totR.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF5F3FF' } };
+                    if (c >= 4 && c <= 7) totR.getCell(c).numFmt = DISC_NUM_FMT;
+                }
+                const chkR = scheduleSheet.getRow(exTotRowNum + 1);
+                chkR.getCell(2).value = 'Audit Check';
+                chkR.getCell(3).value = 'Cash − Expense = 0';
+                chkR.getCell(5).value = { formula: `ROUND(D${exTotRowNum}-E${exTotRowNum},2)`, result: 0 } as any;
+                chkR.getCell(7).value = { formula: `ROUND(G${lastExRow},2)`, result: 0 } as any;
+                chkR.getCell(8).value = 'Off-balance-sheet exemption per Ind AS 116.5–6 (0 ROU, 0 Lease Liability)';
+                for (let c = 2; c <= 8; c++) {
+                    chkR.getCell(c).font = { name: FONT_NAME, size: 9.5, italic: true, color: { argb: 'FF047857' } };
+                    chkR.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFECFDF5' } };
+                }
+                chkR.getCell(5).numFmt = DISC_NUM_FMT;
+                chkR.getCell(7).numFmt = DISC_NUM_FMT;
+                applyTableBorders(scheduleSheet, 4, 7, 2, 8);
+                applyTableBorders(scheduleSheet, 9, exTotRowNum + 1, 2, 8, [exTotRowNum]);
+            }
+            const backCellEx = scheduleSheet.getCell(`B${exTotRowNum + 3}`);
+            backCellEx.value = {
+                formula: `HYPERLINK("#'Lead Sheet'!A1","Back to Lead Sheet")`,
+                result: 'Back to Lead Sheet',
+            } as any;
+            backCellEx.font = { name: FONT_NAME, size: 10, color: { argb: 'FF2563EB' }, underline: true };
+
+            // Populate Lead Sheet row for exempt lease (0 ROU, 0 Liability, 0 Interest, 0 Depreciation)
+            const lrEx = leadSheet.getRow(leadRowNum);
+            lrEx.getCell(2).value = leaseIdSafe;
+            lrEx.getCell(3).value = `${safeTitle} [Exempt: ${exType === 'LOW_VALUE' ? 'Low-Value' : 'Short-Term'}]`;
+            lrEx.getCell(4).value = commDate ? formatDdMmYyyy(commDate) : 'N/A';
+            lrEx.getCell(5).value = paymentFrequency;
+            lrEx.getCell(6).value = 0;
+            lrEx.getCell(6).numFmt = '0.00%';
+            lrEx.getCell(7).value = 0;
+            lrEx.getCell(7).numFmt = '0.000000%';
+            lrEx.getCell(8).value = lease.termMonths;
+            lrEx.getCell(9).value = formatDdMmYyyy(reportingDateIso);
+            lrEx.getCell(10).value = 0;
+            lrEx.getCell(11).value = 0;
+            lrEx.getCell(12).value = 0;
+            lrEx.getCell(13).value = 0;
+            [10, 11, 12, 13].forEach(c => { lrEx.getCell(c).numFmt = DISC_NUM_FMT; });
+            const linkExCell = lrEx.getCell(14);
+            linkExCell.value = {
+                formula: `HYPERLINK("#'${escapedTab}'!A1","Go to Working")`,
+                result: 'Go to Working',
+            } as any;
+            linkExCell.font = { color: { argb: 'FF7C3AED' }, underline: true };
+            return;
+        }
 
         // Populate Summary of lease terms (Rows 4–7)
         scheduleSheet.mergeCells('B4:K4');
@@ -1377,6 +1606,7 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
             }
 
             // Accumulate into Consolidated Schedule (by YYYY-MM) with live cell refs
+            // Avoid double-counting Opening/Closing if a lease terminates in the same YYYY-MM as its last regular period
             const monthKey = (row.date && row.date.length >= 7)
                 ? row.date.substring(0, 7)
                 : `P${String(index + 1).padStart(4, '0')}`;
@@ -1384,13 +1614,27 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
                 opening: 0, payment: 0, interest: 0, principal: 0,
                 closing: 0, openingRou: 0, depreciation: 0, closingRou: 0,
                 liabDerec: 0, rouDerec: 0,
-                refs: [], nonTermRefs: [], termRefs: [],
+                openRefs: [], closeRefs: [], nonTermRefs: [], termRefs: [],
             };
-            cur.opening += safeNum(row.openingBalance);
-            cur.closing += safeNum(row.closingBalance);
-            cur.openingRou += safeNum(row.openingRou);
-            cur.closingRou += safeNum(row.closingRou);
-            cur.refs.push({ escapedTab, row: excelRow });
+            const prevSameLeaseCloseIdx = cur.closeRefs.findIndex(r => r.escapedTab === escapedTab);
+            if (isTermRow && prevSameLeaseCloseIdx >= 0) {
+                // Same-month termination: keep prior regular row in openRefs, replace closeRefs with termination row (0)
+                const prevRowObj = scheduleRows[index - 1];
+                if (prevRowObj) {
+                    cur.closing -= safeNum(prevRowObj.closingBalance);
+                    cur.closingRou -= safeNum(prevRowObj.closingRou);
+                }
+                cur.closeRefs[prevSameLeaseCloseIdx] = { escapedTab, row: excelRow };
+                cur.closing += safeNum(row.closingBalance);
+                cur.closingRou += safeNum(row.closingRou);
+            } else {
+                cur.opening += safeNum(row.openingBalance);
+                cur.closing += safeNum(row.closingBalance);
+                cur.openingRou += safeNum(row.openingRou);
+                cur.closingRou += safeNum(row.closingRou);
+                cur.openRefs.push({ escapedTab, row: excelRow });
+                cur.closeRefs.push({ escapedTab, row: excelRow });
+            }
             if (isTermRow) {
                 const tLiab = safeNum(row.openingBalance);
                 const tRou = safeNum(row.openingRou);
@@ -1473,15 +1717,14 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         } as any;
         linkCell.font = { name: FONT_NAME, size: 10, color: { argb: 'FF2563EB' }, underline: true };
 
-        // Frequency-aware Reporting Date match (matching reporting.ts 1:1: pre-commencement/exempt = 0;
+        // Frequency-aware Reporting Date match (matching reporting.ts 1:1: pre-commencement = 0;
         // commenced but before first schedule row date = initialROU / initialLiability; else matched row closing)
-        const leaseIsExempt = Boolean(lease.isExempt) || (scheduleRows.length > 0 && Boolean((scheduleRows[0] as any).isExemptExpense));
         let closingRou = 0;
         let closingLiab = 0;
         let closingRouFormula: string | null = null;
         let closingLiabFormula: string | null = null;
 
-        if (scheduleRows.length > 0 && !leaseIsExempt) {
+        if (scheduleRows.length > 0) {
             if (commDate && reportingDate < commDate) {
                 closingRou = 0;
                 closingLiab = 0;
@@ -1611,7 +1854,7 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
 
         const rObj = consolidatedSheet.getRow(rNum);
         rObj.getCell(2).value = displayMonth; // B
-        rObj.getCell(3).value = { formula: buildSumRefFormula(d.refs, 'D'), result: Number(d.opening.toFixed(2)) } as any; // C: Opening Liab
+        rObj.getCell(3).value = { formula: buildSumRefFormula(d.openRefs, 'D'), result: Number(d.opening.toFixed(2)) } as any; // C: Opening Liab
         rObj.getCell(4).value = d.nonTermRefs.length > 0
             ? ({ formula: buildSumRefFormula(d.nonTermRefs, 'E'), result: Number(d.payment.toFixed(2)) } as any)
             : 0; // D: Payment
@@ -1621,12 +1864,12 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         rObj.getCell(6).value = d.nonTermRefs.length > 0
             ? ({ formula: buildSumRefFormula(d.nonTermRefs, 'G'), result: Number(d.principal.toFixed(2)) } as any)
             : 0; // F: Principal
-        // G: Exact cross-sheet SUM of each active lease tab's Closing Liability (exact across Arrears, Day-0 Advance, Rent-Free & Terminations!)
+        // G: Exact cross-sheet SUM of each active lease tab's Closing Liability (exact across Arrears, Day-0 Advance, Rent-Free & Same-Month Terminations!)
         rObj.getCell(7).value = {
-            formula: buildSumRefFormula(d.refs, 'H'),
+            formula: buildSumRefFormula(d.closeRefs, 'H'),
             result: Number(d.closing.toFixed(2)),
         } as any;
-        rObj.getCell(8).value = { formula: buildSumRefFormula(d.refs, 'I'), result: Number(d.openingRou.toFixed(2)) } as any; // H: Opening ROU
+        rObj.getCell(8).value = { formula: buildSumRefFormula(d.openRefs, 'I'), result: Number(d.openingRou.toFixed(2)) } as any; // H: Opening ROU
         rObj.getCell(9).value = d.nonTermRefs.length > 0
             ? ({ formula: buildSumRefFormula(d.nonTermRefs, 'J'), result: Number(d.depreciation.toFixed(2)) } as any)
             : 0; // I: Depreciation
@@ -1706,18 +1949,15 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
     } as any;
     backCell.font = { name: FONT_NAME, size: 10, color: { argb: 'FF2563EB' }, underline: true };
 
-    // ---------- Sheet N: Statutory Disclosures (Ind AS 116) — Col B..F (Main Comparative) + Col B..J (Breakdowns) ----------
+    // ---------- Sheet N: Statutory Disclosures (Ind AS 116) — Crisp 5-Column (Col B..F) Executive Statutory Note ----------
     //   Single Source of Truth: Driven directly by generateReportingSnapshot (reporting.ts) + live cross-sheet Excel formulas!
-    //   Col C = Cumulative Amount (Inception → Reporting Date)
-    //   Col D = Beginning Amount (Inception → Prior Period Cut-off)
-    //   Col E = Current Period Amount (Period Start → Reporting Date, live formula = C − D / Roll-Forward)
-    //   Col F = Formula / Period Link Reference
+    //   Wide 9-column breakdowns (Asset-Class ROU Roll-Forward & Lease-wise Breakdown) live cleanly on 'Breakdown Schedules'.
     const discSheet = workbook.addWorksheet('Disclosures (Ind AS 116)', {
         properties: { tabColor: { argb: 'FF312E81' } },
         pageSetup: CLEAN_PAGE_SETUP,
     });
     writeSheetBanner(discSheet, 'Disclosures');
-    [3, 48, 22, 22, 24, 48, 20, 20, 20, 20].forEach((w, idx) => { discSheet.getColumn(idx + 1).width = w; });
+    [3, 48, 22, 22, 24, 48].forEach((w, idx) => { discSheet.getColumn(idx + 1).width = w; });
 
     const discHeaders = [
         'Disclosure Line Item / Statutory Note',
@@ -1862,6 +2102,8 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         intRefs: string[];
         depRefs: string[];
         payRefs: string[];
+        shortTermExpRefs: string[];
+        lowValueExpRefs: string[];
         day0AdvExcludedVal: number;
         addLiabRefs: string[];
         addRouRefs: string[];
@@ -1882,7 +2124,7 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
     const collectLinkRefs = (asOfDate: Date | null): SnapshotLinkRefs => {
         const m: SnapshotLinkRefs = {
             closeRouRefs: [], closeLiabRefs: [],
-            intRefs: [], depRefs: [], payRefs: [], day0AdvExcludedVal: 0,
+            intRefs: [], depRefs: [], payRefs: [], shortTermExpRefs: [], lowValueExpRefs: [], day0AdvExcludedVal: 0,
             addLiabRefs: [], addRouRefs: [],
             termLiabRefs: [], termRouRefs: [],
             year1Ranges: [], year2Ranges: [], year3Ranges: [],
@@ -1901,11 +2143,29 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
 
             if (commD != null && asOfDate < commD) {
                 if (sched.length > 0) {
-                    m.uncommencedRanges.push(`SUM('${esc}'!E${SCHED_START_ROW}:E${sched.length + SCHED_START_ROW - 1})`);
+                    const payCol = isExempt ? 'D' : 'E';
+                    m.uncommencedRanges.push(`SUM('${esc}'!${payCol}${SCHED_START_ROW}:${payCol}${sched.length + SCHED_START_ROW - 1})`);
                 }
                 return;
             }
-            if (isExempt || sched.length === 0) return;
+            if (isExempt) {
+                // Collect live Straight-Line Expense refs (Col E on exempt tab) for Short-Term / Low-Value P&L Disclosures
+                const exRows: number[] = [];
+                sched.forEach((r, idx) => {
+                    const rd = r.date ? parseIsoDateUTC(r.date) : null;
+                    if (rd && rd <= asOfDate) {
+                        exRows.push(idx + SCHED_START_ROW);
+                    }
+                });
+                const refs = compressRowsToSumRefs(esc, 'E', exRows);
+                if (lease.exemptionType === 'LOW_VALUE') {
+                    m.lowValueExpRefs.push(...refs);
+                } else {
+                    m.shortTermExpRefs.push(...refs);
+                }
+                return;
+            }
+            if (sched.length === 0) return;
 
             let asOfIdx = -1;
             const hasAllDates = sched.every(r => Boolean(r.date));
@@ -2122,75 +2382,120 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         pnlDepRow.number, repCum.totalDepreciationForPeriod, repBeg?.totalDepreciationForPeriod ?? 0, repCur.totalDepreciationForPeriod
     );
 
-    const pnlShortTermRow = addDiscRow({
-        item: 'Expense relating to Short-Term Leases',
-        cum: repCum.totalShortTermLeaseExpense,
-        beg: repBeg?.totalShortTermLeaseExpense ?? 0,
-        ref: 'Ind AS 116.53(c) — Exempt ≤ 12m leases',
-    });
-    discSheet.getCell(`E${pnlShortTermRow.number}`).value = curMovementCell(
-        pnlShortTermRow.number, repCum.totalShortTermLeaseExpense, repBeg?.totalShortTermLeaseExpense ?? 0, repCur.totalShortTermLeaseExpense
+    const hasAnyVal = (...vals: number[]) => vals.some(v => Math.abs(v) > 0.005);
+
+    const pnlShortTermRow = hasAnyVal(repCum.totalShortTermLeaseExpense, repBeg?.totalShortTermLeaseExpense ?? 0, repCur.totalShortTermLeaseExpense)
+        ? (() => {
+            const r = addDiscRow({
+                item: 'Expense relating to Short-Term Leases',
+                cum: sumFormula(cumLinks.shortTermExpRefs, repCum.totalShortTermLeaseExpense),
+                beg: hasBeg ? sumFormula(begLinks.shortTermExpRefs, repBeg!.totalShortTermLeaseExpense) : 0,
+                ref: 'Ind AS 116.53(c) — Linked to Short-Term Exempt tab(s) Col E; E = C−D',
+            });
+            discSheet.getCell(`E${r.number}`).value = curMovementCell(
+                r.number, repCum.totalShortTermLeaseExpense, repBeg?.totalShortTermLeaseExpense ?? 0, repCur.totalShortTermLeaseExpense
+            );
+            return r;
+        })()
+        : null;
+
+    const pnlLowValueRow = hasAnyVal(repCum.totalLowValueLeaseExpense, repBeg?.totalLowValueLeaseExpense ?? 0, repCur.totalLowValueLeaseExpense)
+        ? (() => {
+            const r = addDiscRow({
+                item: 'Expense relating to Low-Value Asset Leases',
+                cum: sumFormula(cumLinks.lowValueExpRefs, repCum.totalLowValueLeaseExpense),
+                beg: hasBeg ? sumFormula(begLinks.lowValueExpRefs, repBeg!.totalLowValueLeaseExpense) : 0,
+                ref: 'Ind AS 116.53(d) — Linked to Low-Value Exempt tab(s) Col E; E = C−D',
+            });
+            discSheet.getCell(`E${r.number}`).value = curMovementCell(
+                r.number, repCum.totalLowValueLeaseExpense, repBeg?.totalLowValueLeaseExpense ?? 0, repCur.totalLowValueLeaseExpense
+            );
+            return r;
+        })()
+        : null;
+
+    const pnlVarRow = hasAnyVal(repCum.totalVariableLeaseExpense, repBeg?.totalVariableLeaseExpense ?? 0, repCur.totalVariableLeaseExpense)
+        ? (() => {
+            const r = addDiscRow({
+                item: 'Variable Lease Payments (Not in Liability)',
+                cum: repCum.totalVariableLeaseExpense,
+                beg: repBeg?.totalVariableLeaseExpense ?? 0,
+                ref: 'Ind AS 116.53(e)',
+            });
+            discSheet.getCell(`E${r.number}`).value = curMovementCell(
+                r.number, repCum.totalVariableLeaseExpense, repBeg?.totalVariableLeaseExpense ?? 0, repCur.totalVariableLeaseExpense
+            );
+            return r;
+        })()
+        : null;
+
+    if (hasAnyVal(repCum.totalSubleaseIncome, repBeg?.totalSubleaseIncome ?? 0, repCur.totalSubleaseIncome)) {
+        const pnlSubleaseRow = addDiscRow({
+            item: 'Income from Subleasing Right-of-Use Assets',
+            cum: repCum.totalSubleaseIncome,
+            beg: repBeg?.totalSubleaseIncome ?? 0,
+            ref: 'Ind AS 116.53(f)',
+        });
+        discSheet.getCell(`E${pnlSubleaseRow.number}`).value = curMovementCell(
+            pnlSubleaseRow.number, repCum.totalSubleaseIncome, repBeg?.totalSubleaseIncome ?? 0, repCur.totalSubleaseIncome
+        );
+    }
+
+    const hasModActivity = hasAnyVal(
+        repCum.totalGainLossOnModification, repBeg?.totalGainLossOnModification ?? 0, repCur.totalGainLossOnModification,
+        repCum.liabilityReconciliation.modifications, repBeg?.liabilityReconciliation.modifications ?? 0, repCur.liabilityReconciliation.modifications,
+        rouClassSum(repCum, 'modifications'), rouClassSum(repBeg, 'modifications'), rouClassSum(repCur, 'modifications')
+    );
+    const hasTermActivity = hasAnyVal(
+        repCum.totalGainLossOnTermination, repBeg?.totalGainLossOnTermination ?? 0, repCur.totalGainLossOnTermination,
+        repCum.liabilityReconciliation.terminationsDerecognized, repBeg?.liabilityReconciliation.terminationsDerecognized ?? 0, repCur.liabilityReconciliation.terminationsDerecognized,
+        rouClassSum(repCum, 'derecognitions'), rouClassSum(repBeg, 'derecognitions'), rouClassSum(repCur, 'derecognitions')
+    );
+    const hasFxActivity = hasAnyVal(
+        repCum.totalFxTranslationDifference, repBeg?.totalFxTranslationDifference ?? 0, repCur.totalFxTranslationDifference
     );
 
-    const pnlLowValueRow = addDiscRow({
-        item: 'Expense relating to Low-Value Asset Leases',
-        cum: repCum.totalLowValueLeaseExpense,
-        beg: repBeg?.totalLowValueLeaseExpense ?? 0,
-        ref: 'Ind AS 116.53(d) — Exempt low-value asset leases',
-    });
-    discSheet.getCell(`E${pnlLowValueRow.number}`).value = curMovementCell(
-        pnlLowValueRow.number, repCum.totalLowValueLeaseExpense, repBeg?.totalLowValueLeaseExpense ?? 0, repCur.totalLowValueLeaseExpense
-    );
+    const pnlModGainLossRow = hasModActivity
+        ? (() => {
+            const r = addDiscRow({
+                item: 'Gain / (Loss) on Lease Modifications',
+                cum: repCum.totalGainLossOnModification,
+                beg: repBeg?.totalGainLossOnModification ?? 0,
+                ref: 'Ind AS 116.46(a)–(b) — Current Period E = C−D',
+            });
+            discSheet.getCell(`E${r.number}`).value = curMovementCell(
+                r.number, repCum.totalGainLossOnModification, repBeg?.totalGainLossOnModification ?? 0, repCur.totalGainLossOnModification
+            );
+            return r;
+        })()
+        : null;
 
-    const pnlVarRow = addDiscRow({
-        item: 'Variable Lease Payments (Not in Liability)',
-        cum: repCum.totalVariableLeaseExpense,
-        beg: repBeg?.totalVariableLeaseExpense ?? 0,
-        ref: 'Ind AS 116.53(e)',
-    });
-    discSheet.getCell(`E${pnlVarRow.number}`).value = curMovementCell(
-        pnlVarRow.number, repCum.totalVariableLeaseExpense, repBeg?.totalVariableLeaseExpense ?? 0, repCur.totalVariableLeaseExpense
-    );
+    const pnlTermGainLossRow = hasTermActivity
+        ? (() => {
+            const r = addDiscRow({
+                item: 'Gain / (Loss) on Early Lease Termination',
+                cum: repCum.totalGainLossOnTermination,
+                beg: repBeg?.totalGainLossOnTermination ?? 0,
+                ref: 'Ind AS 116.46(a) — Derecognised Liability − ROU − Penalty',
+            });
+            discSheet.getCell(`E${r.number}`).value = curMovementCell(
+                r.number, repCum.totalGainLossOnTermination, repBeg?.totalGainLossOnTermination ?? 0, repCur.totalGainLossOnTermination
+            );
+            return r;
+        })()
+        : null;
 
-    const pnlSubleaseRow = addDiscRow({
-        item: 'Income from Subleasing Right-of-Use Assets',
-        cum: repCum.totalSubleaseIncome,
-        beg: repBeg?.totalSubleaseIncome ?? 0,
-        ref: 'Ind AS 116.53(f)',
-    });
-    discSheet.getCell(`E${pnlSubleaseRow.number}`).value = curMovementCell(
-        pnlSubleaseRow.number, repCum.totalSubleaseIncome, repBeg?.totalSubleaseIncome ?? 0, repCur.totalSubleaseIncome
-    );
-
-    const pnlModGainLossRow = addDiscRow({
-        item: 'Gain / (Loss) on Lease Modifications',
-        cum: repCum.totalGainLossOnModification,
-        beg: repBeg?.totalGainLossOnModification ?? 0,
-        ref: 'Ind AS 116.46(a)–(b) — Current Period E = C−D',
-    });
-    discSheet.getCell(`E${pnlModGainLossRow.number}`).value = curMovementCell(
-        pnlModGainLossRow.number, repCum.totalGainLossOnModification, repBeg?.totalGainLossOnModification ?? 0, repCur.totalGainLossOnModification
-    );
-
-    const pnlTermGainLossRow = addDiscRow({
-        item: 'Gain / (Loss) on Early Lease Termination',
-        cum: repCum.totalGainLossOnTermination,
-        beg: repBeg?.totalGainLossOnTermination ?? 0,
-        ref: 'Ind AS 116.46(a) — Derecognised Liability − ROU − Penalty',
-    });
-    discSheet.getCell(`E${pnlTermGainLossRow.number}`).value = curMovementCell(
-        pnlTermGainLossRow.number, repCum.totalGainLossOnTermination, repBeg?.totalGainLossOnTermination ?? 0, repCur.totalGainLossOnTermination
-    );
-
-    const pnlFxRow = addDiscRow({
-        item: 'Foreign Exchange Gain / (Loss) on Lease Liabilities',
-        cum: repCum.totalFxTranslationDifference,
-        beg: repBeg?.totalFxTranslationDifference ?? 0,
-        ref: 'Ind AS 21.28 — Current Period E = C−D',
-    });
-    discSheet.getCell(`E${pnlFxRow.number}`).value = curMovementCell(
-        pnlFxRow.number, repCum.totalFxTranslationDifference, repBeg?.totalFxTranslationDifference ?? 0, repCur.totalFxTranslationDifference
-    );
+    if (hasFxActivity) {
+        const pnlFxRow = addDiscRow({
+            item: 'Foreign Exchange Gain / (Loss) on Lease Liabilities',
+            cum: repCum.totalFxTranslationDifference,
+            beg: repBeg?.totalFxTranslationDifference ?? 0,
+            ref: 'Ind AS 21.28 — Current Period E = C−D',
+        });
+        discSheet.getCell(`E${pnlFxRow.number}`).value = curMovementCell(
+            pnlFxRow.number, repCum.totalFxTranslationDifference, repBeg?.totalFxTranslationDifference ?? 0, repCur.totalFxTranslationDifference
+        );
+    }
     addDiscRow({});
 
     // 3. ROU Asset Roll-Forward
@@ -2403,7 +2708,7 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         lTermPenMemoRowNum = memoRow.number;
     }
 
-    if (cumLinks.termLiabRefs.length > 0 || cumLinks.termRouRefs.length > 0) {
+    if (pnlTermGainLossRow && (cumLinks.termLiabRefs.length > 0 || cumLinks.termRouRefs.length > 0)) {
         const glFormulaC = lTermPenMemoRowNum != null
             ? `C${lTermRow.number}-C${rTermRow.number}-C${lTermPenMemoRowNum}`
             : `C${lTermRow.number}-C${rTermRow.number}`;
@@ -2421,37 +2726,49 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
     }
     addDiscRow({});
 
-    // Section 4B: Separate Summary — Modifications, Terminations & FX Impact
-    addSectionHeader('4B. Separate Summary: Modifications, Terminations & FX Impact', 'Ind AS 116.39–46 / Ind AS 21');
-    const link3Cols = (item: string, targetRow: number, cumV: number, begV: number, curV: number, refTxt: string) => {
-        addDiscRow({
-            item,
-            cum: { formula: `C${targetRow}`, result: Number(cumV.toFixed(2)) } as any,
-            beg: hasBeg ? ({ formula: `D${targetRow}`, result: Number(begV.toFixed(2)) } as any) : 0,
-            cur: { formula: `E${targetRow}`, result: Number(curV.toFixed(2)) } as any,
-            ref: refTxt,
-        });
-    };
-    link3Cols('Modifications — Lease Liability Adjustment', lModRow.number, cumLR.modifications, begLR?.modifications ?? 0, curLR.modifications, `Linked to Liability Recon Row ${lModRow.number}`);
-    link3Cols('Modifications — ROU Asset Adjustment', rModRow.number, cumRouMod, begRouMod, curRouMod, `Linked to ROU Roll-Forward Row ${rModRow.number}`);
-    link3Cols('Modifications — Net Gain / (Loss) in P&L', pnlModGainLossRow.number, repCum.totalGainLossOnModification, repBeg?.totalGainLossOnModification ?? 0, repCur.totalGainLossOnModification, `Linked to P&L Row ${pnlModGainLossRow.number}`);
-    link3Cols('Terminations — Lease Liability Derecognised', lTermRow.number, cumLR.terminationsDerecognized, begLR?.terminationsDerecognized ?? 0, curLR.terminationsDerecognized, `Linked to Liability Recon Row ${lTermRow.number}`);
-    link3Cols('Terminations — ROU Asset Derecognised', rTermRow.number, cumRouDerec, begRouDerec, curRouDerec, `Linked to ROU Roll-Forward Row ${rTermRow.number}`);
-    link3Cols(
-        'Terminations — Net Gain / (Loss) in P&L',
-        pnlTermGainLossRow.number,
-        repCum.totalGainLossOnTermination,
-        repBeg?.totalGainLossOnTermination ?? 0,
-        repCur.totalGainLossOnTermination,
-        `Linked to P&L Row ${pnlTermGainLossRow.number}`,
-    );
-    link3Cols('Foreign Exchange — Lease Liability Translation Difference', lFxRow.number, cumLR.fxTranslationDifference, begLR?.fxTranslationDifference ?? 0, curLR.fxTranslationDifference, `Linked to Liability Recon Row ${lFxRow.number}`);
-    addDiscRow({
-        item: 'Foreign Exchange — ROU Asset Translation Impact',
-        cum: 0, beg: 0, cur: 0,
-        ref: 'Non-monetary asset held at historical commencement rate (Ind AS 21.23(b))',
-    });
-    addDiscRow({});
+    // Section 4B: Separate Event Summary (Only rendered for active events to eliminate empty clutter)
+    if (hasModActivity || hasTermActivity || hasFxActivity) {
+        addSectionHeader('4B. Separate Summary: Modifications, Terminations & FX Impact', 'Ind AS 116.39–46 / Ind AS 21');
+        const link3Cols = (item: string, targetRow: number, cumV: number, begV: number, curV: number, refTxt: string) => {
+            addDiscRow({
+                item,
+                cum: { formula: `C${targetRow}`, result: Number(cumV.toFixed(2)) } as any,
+                beg: hasBeg ? ({ formula: `D${targetRow}`, result: Number(begV.toFixed(2)) } as any) : 0,
+                cur: { formula: `E${targetRow}`, result: Number(curV.toFixed(2)) } as any,
+                ref: refTxt,
+            });
+        };
+        if (hasModActivity) {
+            link3Cols('Modifications — Lease Liability Adjustment', lModRow.number, cumLR.modifications, begLR?.modifications ?? 0, curLR.modifications, `Linked to Liability Recon Row ${lModRow.number}`);
+            link3Cols('Modifications — ROU Asset Adjustment', rModRow.number, cumRouMod, begRouMod, curRouMod, `Linked to ROU Roll-Forward Row ${rModRow.number}`);
+            if (pnlModGainLossRow) {
+                link3Cols('Modifications — Net Gain / (Loss) in P&L', pnlModGainLossRow.number, repCum.totalGainLossOnModification, repBeg?.totalGainLossOnModification ?? 0, repCur.totalGainLossOnModification, `Linked to P&L Row ${pnlModGainLossRow.number}`);
+            }
+        }
+        if (hasTermActivity) {
+            link3Cols('Terminations — Lease Liability Derecognised', lTermRow.number, cumLR.terminationsDerecognized, begLR?.terminationsDerecognized ?? 0, curLR.terminationsDerecognized, `Linked to Liability Recon Row ${lTermRow.number}`);
+            link3Cols('Terminations — ROU Asset Derecognised', rTermRow.number, cumRouDerec, begRouDerec, curRouDerec, `Linked to ROU Roll-Forward Row ${rTermRow.number}`);
+            if (pnlTermGainLossRow) {
+                link3Cols(
+                    'Terminations — Net Gain / (Loss) in P&L',
+                    pnlTermGainLossRow.number,
+                    repCum.totalGainLossOnTermination,
+                    repBeg?.totalGainLossOnTermination ?? 0,
+                    repCur.totalGainLossOnTermination,
+                    `Linked to P&L Row ${pnlTermGainLossRow.number}`,
+                );
+            }
+        }
+        if (hasFxActivity) {
+            link3Cols('Foreign Exchange — Lease Liability Translation Difference', lFxRow.number, cumLR.fxTranslationDifference, begLR?.fxTranslationDifference ?? 0, curLR.fxTranslationDifference, `Linked to Liability Recon Row ${lFxRow.number}`);
+            addDiscRow({
+                item: 'Foreign Exchange — ROU Asset Translation Impact',
+                cum: 0, beg: 0, cur: 0,
+                ref: 'Non-monetary asset held at historical commencement rate (Ind AS 21.23(b))',
+            });
+        }
+        addDiscRow({});
+    }
 
     // Section 5: Cash Flow Disclosures (Ind AS 116.53(g) / Ind AS 7)
     addSectionHeader('5. Cash Flow Disclosures (Financing & Operating)', 'Ind AS 116.53(g) / Ind AS 7');
@@ -2469,7 +2786,7 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         cfPrinRow.number, cumCF.principalPaidFinancing, begCF?.principalPaidFinancing ?? 0, curCF.principalPaidFinancing
     );
 
-    const cfIntRow = addDiscRow({
+    addDiscRow({
         item: 'Interest Paid — Financing Activities (Ind AS 7.33)',
         cum: { formula: `C${pnlIntRow.number}`, result: cumCF.interestPaidFinancing } as any,
         beg: hasBeg ? ({ formula: `D${pnlIntRow.number}`, result: begCF!.interestPaidFinancing } as any) : 0,
@@ -2477,42 +2794,65 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         ref: `Linked to P&L Interest Expense Row ${pnlIntRow.number}`,
     });
 
-    const cfPenRow = addDiscRow({
-        item: 'Early Termination Settlement Penalty Paid',
-        cum: cumCF.terminationPenaltyPaid ?? 0,
-        beg: begCF?.terminationPenaltyPaid ?? 0,
-        ref: 'Early exit cash settlement',
-    });
-    discSheet.getCell(`E${cfPenRow.number}`).value = curMovementCell(
-        cfPenRow.number, cumCF.terminationPenaltyPaid ?? 0, begCF?.terminationPenaltyPaid ?? 0, curCF.terminationPenaltyPaid ?? 0
-    );
+    const cfPenRow = hasAnyVal(cumCF.terminationPenaltyPaid ?? 0, begCF?.terminationPenaltyPaid ?? 0, curCF.terminationPenaltyPaid ?? 0)
+        ? (() => {
+            const r = addDiscRow({
+                item: 'Early Termination Settlement Penalty Paid',
+                cum: cumCF.terminationPenaltyPaid ?? 0,
+                beg: begCF?.terminationPenaltyPaid ?? 0,
+                ref: 'Early exit cash settlement',
+            });
+            discSheet.getCell(`E${r.number}`).value = curMovementCell(
+                r.number, cumCF.terminationPenaltyPaid ?? 0, begCF?.terminationPenaltyPaid ?? 0, curCF.terminationPenaltyPaid ?? 0
+            );
+            return r;
+        })()
+        : null;
 
-    const cfExemptRow = addDiscRow({
-        item: 'Short-Term & Low-Value Lease Payments — Operating (53(c)-(d))',
-        cum: { formula: `C${pnlShortTermRow.number}+C${pnlLowValueRow.number}`, result: cumCF.shortTermAndLowValueOperating } as any,
-        beg: hasBeg ? ({ formula: `D${pnlShortTermRow.number}+D${pnlLowValueRow.number}`, result: begCF!.shortTermAndLowValueOperating } as any) : 0,
-        cur: { formula: `E${pnlShortTermRow.number}+E${pnlLowValueRow.number}`, result: curCF.shortTermAndLowValueOperating } as any,
-        ref: `Linked to P&L Rows ${pnlShortTermRow.number} & ${pnlLowValueRow.number}`,
-    });
+    const cfExemptRow = (pnlShortTermRow != null || pnlLowValueRow != null || hasAnyVal(cumCF.shortTermAndLowValueOperating, begCF?.shortTermAndLowValueOperating ?? 0, curCF.shortTermAndLowValueOperating))
+        ? (() => {
+            const buildExF = (col: string) => {
+                const parts: string[] = [];
+                if (pnlShortTermRow) parts.push(`${col}${pnlShortTermRow.number}`);
+                if (pnlLowValueRow) parts.push(`${col}${pnlLowValueRow.number}`);
+                return parts.length > 0 ? parts.join('+') : null;
+            };
+            const fC = buildExF('C');
+            const fD = buildExF('D');
+            const fE = buildExF('E');
+            return addDiscRow({
+                item: 'Short-Term & Low-Value Lease Payments — Operating (53(c)-(d))',
+                cum: fC ? ({ formula: fC, result: cumCF.shortTermAndLowValueOperating } as any) : cumCF.shortTermAndLowValueOperating,
+                beg: hasBeg ? (fD ? ({ formula: fD, result: begCF!.shortTermAndLowValueOperating } as any) : begCF!.shortTermAndLowValueOperating) : 0,
+                cur: fE ? ({ formula: fE, result: curCF.shortTermAndLowValueOperating } as any) : curCF.shortTermAndLowValueOperating,
+                ref: 'Linked to P&L Short-Term & Low-Value Expense rows',
+            });
+        })()
+        : null;
 
-    const cfVarRow = addDiscRow({
-        item: 'Variable Lease Payments — Operating (53(e))',
-        cum: { formula: `C${pnlVarRow.number}`, result: cumCF.variableLeasePaymentsOperating } as any,
-        beg: hasBeg ? ({ formula: `D${pnlVarRow.number}`, result: begCF!.variableLeasePaymentsOperating } as any) : 0,
-        cur: { formula: `E${pnlVarRow.number}`, result: curCF.variableLeasePaymentsOperating } as any,
-        ref: `Linked to P&L Row ${pnlVarRow.number}`,
-    });
+    const cfVarRow = pnlVarRow != null
+        ? addDiscRow({
+            item: 'Variable Lease Payments — Operating (53(e))',
+            cum: { formula: `C${pnlVarRow.number}`, result: cumCF.variableLeasePaymentsOperating } as any,
+            beg: hasBeg ? ({ formula: `D${pnlVarRow.number}`, result: begCF!.variableLeasePaymentsOperating } as any) : 0,
+            cur: { formula: `E${pnlVarRow.number}`, result: curCF.variableLeasePaymentsOperating } as any,
+            ref: `Linked to P&L Row ${pnlVarRow.number}`,
+        })
+        : null;
+
+    const buildCfTotalCell = (col: string, payRefs: string[], exactVal: number) => {
+        if (payRefs.length === 0 || payRefs.length > 200) return Number(exactVal.toFixed(2));
+        const terms = [...payRefs];
+        if (cfPenRow) terms.push(`${col}${cfPenRow.number}`);
+        if (cfExemptRow) terms.push(`${col}${cfExemptRow.number}`);
+        if (cfVarRow) terms.push(`${col}${cfVarRow.number}`);
+        return { formula: terms.join('+'), result: Number(exactVal.toFixed(2)) } as any;
+    };
 
     const cfTotalRow = addDiscRow({
         item: 'Total Cash Outflow for Leases (Ind AS 116.53(g))',
-        cum: cumLinks.payRefs.length > 0 && cumLinks.payRefs.length <= 200
-            ? ({ formula: `${cumLinks.payRefs.join('+')}+C${cfPenRow.number}+C${cfExemptRow.number}+C${cfVarRow.number}`, result: cumCF.totalCashOutflowForLeases } as any)
-            : cumCF.totalCashOutflowForLeases,
-        beg: hasBeg
-            ? (begLinks.payRefs.length > 0 && begLinks.payRefs.length <= 200
-                ? ({ formula: `${begLinks.payRefs.join('+')}+D${cfPenRow.number}+D${cfExemptRow.number}+D${cfVarRow.number}`, result: begCF!.totalCashOutflowForLeases } as any)
-                : begCF!.totalCashOutflowForLeases)
-            : 0,
+        cum: buildCfTotalCell('C', cumLinks.payRefs, cumCF.totalCashOutflowForLeases),
+        beg: hasBeg ? buildCfTotalCell('D', begLinks.payRefs, begCF!.totalCashOutflowForLeases) : 0,
         ref: 'Scheduled lease cash payments (incl. Day-0) + Penalty + Exempt + Variable',
     });
     discSheet.getCell(`E${cfTotalRow.number}`).value = curMovementCell(
@@ -2597,18 +2937,20 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
     mPv.font = { bold: true };
     addDiscRow({});
 
-    // Section 6B: Uncommenced Lease Commitments
-    addSectionHeader('6B. Uncommenced Lease Commitments (Off-Balance Sheet)', 'Ind AS 116.59(b)(iv)');
-    const uncommRow = addDiscRow({
-        item: 'Undiscounted Future Payments — Leases Not Yet Commenced',
-        cum: sumFormula(cumLinks.uncommencedRanges, repCum.totalUncommencedLeaseCommitments),
-        beg: hasBeg ? sumFormula(begLinks.uncommencedRanges, repBeg!.totalUncommencedLeaseCommitments) : 0,
-        ref: 'Uncommenced leases excluded from Balance Sheet & Maturity Analysis',
-    });
-    discSheet.getCell(`E${uncommRow.number}`).value = curMovementCell(
-        uncommRow.number, repCum.totalUncommencedLeaseCommitments, repBeg?.totalUncommencedLeaseCommitments ?? 0, repCur.totalUncommencedLeaseCommitments
-    );
-    addDiscRow({});
+    // Section 6B: Uncommenced Lease Commitments (shown only when uncommenced leases exist)
+    if (hasAnyVal(repCum.totalUncommencedLeaseCommitments, repBeg?.totalUncommencedLeaseCommitments ?? 0, repCur.totalUncommencedLeaseCommitments)) {
+        addSectionHeader('6B. Uncommenced Lease Commitments (Off-Balance Sheet)', 'Ind AS 116.59(b)(iv)');
+        const uncommRow = addDiscRow({
+            item: 'Undiscounted Future Payments — Leases Not Yet Commenced',
+            cum: sumFormula(cumLinks.uncommencedRanges, repCum.totalUncommencedLeaseCommitments),
+            beg: hasBeg ? sumFormula(begLinks.uncommencedRanges, repBeg!.totalUncommencedLeaseCommitments) : 0,
+            ref: 'Uncommenced leases excluded from Balance Sheet & Maturity Analysis',
+        });
+        discSheet.getCell(`E${uncommRow.number}`).value = curMovementCell(
+            uncommRow.number, repCum.totalUncommencedLeaseCommitments, repBeg?.totalUncommencedLeaseCommitments ?? 0, repCur.totalUncommencedLeaseCommitments
+        );
+        addDiscRow({});
+    }
 
     // Section 7: Deferred Tax Disclosures (Ind AS 12 / IAS 12)
     addSectionHeader('7. Deferred Tax Disclosures (Single Transaction Amendment)', 'Ind AS 12 / IAS 12');
@@ -2680,19 +3022,44 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         dtNet.number,
     ]);
 
-    // Section 8: ROU Asset Roll-Forward by Asset Class (Current Period — Schedule III / Ind AS 116.53)
     addDiscRow({});
-    const acTitleRow = discSheet.getRow(discRowCursor++);
-    acTitleRow.getCell(2).value = '8. ROU Asset Roll-Forward by Asset Class (Current Period — Ind AS 116.53 / Schedule III)';
-    acTitleRow.getCell(2).font = { bold: true, size: 11, color: { argb: 'FF1E1B4B' } };
-    const acHdrRowNum = discRowCursor++;
-    const acHeaders = ['Asset Class', 'Leases', 'Opening ROU', 'Additions', 'Modifications', 'Depreciation', 'Impairment', 'Derecognitions', 'Closing ROU'];
-    acHeaders.forEach((h, idx) => { discSheet.getRow(acHdrRowNum).getCell(idx + 2).value = h; });
-    styleHeaderRow(discSheet, acHdrRowNum, 2, 10, 'FF312E81');
+    const discBreakdownJump = addDiscRow({ item: 'Open ROU Asset-Class & Lease-wise Breakdown Schedules →' });
+    const discBkCell = discSheet.getCell(`B${discBreakdownJump.number}`);
+    discBkCell.value = {
+        formula: `HYPERLINK("#'Breakdown Schedules'!A1","Open ROU Asset-Class & Lease-wise Breakdown Schedules →")`,
+        result: 'Open ROU Asset-Class & Lease-wise Breakdown Schedules →',
+    } as any;
+    discBkCell.font = { bold: true, color: { argb: 'FF4F46E5' }, underline: true };
 
-    const acFirstDataRow = discRowCursor;
+    const discBackRow = addDiscRow({ item: 'Back to Lead Sheet' });
+    const discBackCell = discSheet.getCell(`B${discBackRow.number}`);
+    discBackCell.value = {
+        formula: `HYPERLINK("#'Lead Sheet'!A1","Back to Lead Sheet")`,
+        result: 'Back to Lead Sheet',
+    } as any;
+    discBackCell.font = { color: { argb: 'FF2563EB' }, underline: true };
+
+    // ---------- Sheet N+0.5: Breakdown Schedules (Asset-Class ROU Roll-Forward & Lease-wise Period Breakdown) ----------
+    //   Dedicated clean 9-column sheet so 'Disclosures (Ind AS 116)' remains a crisp 5-column executive note!
+    const bdSheet = workbook.addWorksheet('Breakdown Schedules', {
+        properties: { tabColor: { argb: 'FF475569' } },
+        pageSetup: CLEAN_PAGE_SETUP,
+    });
+    writeSheetBanner(bdSheet, `Statutory Breakdown Schedules — As of ${formatDdMmYyyy(reportingDateIso)}`);
+    [3, 34, 16, 18, 20, 20, 20, 20, 20, 22].forEach((w, idx) => { bdSheet.getColumn(idx + 1).width = w; });
+
+    let bdCursor = 4;
+    const acTitleRow = bdSheet.getRow(bdCursor++);
+    acTitleRow.getCell(2).value = 'A. ROU Asset Roll-Forward by Asset Class (Current Period — Ind AS 116.53 / Schedule III)';
+    acTitleRow.getCell(2).font = { bold: true, size: 11, color: { argb: 'FF1E1B4B' } };
+    const acHdrRowNum = bdCursor++;
+    const acHeaders = ['Asset Class', 'Leases', 'Opening ROU', 'Additions', 'Modifications', 'Depreciation', 'Impairment', 'Derecognitions', 'Closing ROU'];
+    acHeaders.forEach((h, idx) => { bdSheet.getRow(acHdrRowNum).getCell(idx + 2).value = h; });
+    styleHeaderRow(bdSheet, acHdrRowNum, 2, 10, 'FF312E81');
+
+    const acFirstDataRow = bdCursor;
     repCur.rouRollForwardByAssetClass.forEach(ac => {
-        const r = discSheet.getRow(discRowCursor++);
+        const r = bdSheet.getRow(bdCursor++);
         r.getCell(2).value = ac.assetClass;
         r.getCell(3).value = ac.leaseCount;
         r.getCell(4).value = ac.openingRou;
@@ -2708,8 +3075,8 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         for (let c = 4; c <= 10; c++) r.getCell(c).numFmt = DISC_NUM_FMT;
     });
     if (repCur.rouRollForwardByAssetClass.length > 0) {
-        const acLastDataRow = discRowCursor - 1;
-        const acTotRow = discSheet.getRow(discRowCursor++);
+        const acLastDataRow = bdCursor - 1;
+        const acTotRow = bdSheet.getRow(bdCursor++);
         acTotRow.getCell(2).value = 'TOTAL ROU BY ASSET CLASS';
         acTotRow.getCell(3).value = { formula: `SUM(C${acFirstDataRow}:C${acLastDataRow})` } as any;
         ['D', 'E', 'F', 'G', 'H', 'I', 'J'].forEach((col, i) => {
@@ -2720,23 +3087,26 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
             acTotRow.getCell(c).font = { bold: true };
             acTotRow.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
         }
-        applyTableBorders(discSheet, acHdrRowNum, acTotRow.number, 2, 10, [acTotRow.number]);
+        applyTableBorders(bdSheet, acHdrRowNum, acTotRow.number, 2, 10, [acTotRow.number]);
     }
 
-    // Section 9: Lease-wise Period Breakdown (Current Period — Matches Disclosures & Reports UI 1:1)
-    addDiscRow({});
-    const ldTitleRow = discSheet.getRow(discRowCursor++);
-    ldTitleRow.getCell(2).value = '9. Lease-wise Period Breakdown (Current Period)';
+    bdCursor++;
+    const ldTitleRow = bdSheet.getRow(bdCursor++);
+    ldTitleRow.getCell(2).value = 'B. Lease-wise Period Breakdown (Current Period)';
     ldTitleRow.getCell(2).font = { bold: true, size: 11, color: { argb: 'FF1E1B4B' } };
-    const ldHdrRowNum = discRowCursor++;
+    const ldHdrRowNum = bdCursor++;
     const ldHeaders = ['Lease Title', 'Scope', 'Period', 'Closing Liability', 'Period Interest', 'Period Payment', 'Closing ROU', 'Period Depreciation', 'Status'];
-    ldHeaders.forEach((h, idx) => { discSheet.getRow(ldHdrRowNum).getCell(idx + 2).value = h; });
-    styleHeaderRow(discSheet, ldHdrRowNum, 2, 10, 'FF0F172A');
+    ldHeaders.forEach((h, idx) => { bdSheet.getRow(ldHdrRowNum).getCell(idx + 2).value = h; });
+    styleHeaderRow(bdSheet, ldHdrRowNum, 2, 10, 'FF0F172A');
 
-    const ldFirstDataRow = discRowCursor;
+    const ldFirstDataRow = bdCursor;
     repSnap.leaseDetails.forEach(d => {
-        const r = discSheet.getRow(discRowCursor++);
-        const stLabel = d.isNotYetCommenced ? 'Not Commenced' : (d.isExempt ? 'Exempt' : (d.isExpired ? 'Expired / Terminated' : 'Active'));
+        const r = bdSheet.getRow(bdCursor++);
+        const stLabel = d.isNotYetCommenced
+            ? 'Not Commenced'
+            : (d.isExempt
+                ? `Exempt (${d.exemptionType === 'LOW_VALUE' ? 'Low-Value' : 'Short-Term'})`
+                : (d.isExpired ? 'Expired / Terminated' : 'Active'));
         r.getCell(2).value = sanitizeExcelText(d.title);
         r.getCell(3).value = d.scope;
         r.getCell(4).value = d.reportingPeriod;
@@ -2749,8 +3119,8 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         for (let c = 5; c <= 9; c++) r.getCell(c).numFmt = DISC_NUM_FMT;
     });
     if (repSnap.leaseDetails.length > 0) {
-        const ldLastDataRow = discRowCursor - 1;
-        const ldTotRow = discSheet.getRow(discRowCursor++);
+        const ldLastDataRow = bdCursor - 1;
+        const ldTotRow = bdSheet.getRow(bdCursor++);
         ldTotRow.getCell(2).value = 'TOTAL PORTFOLIO';
         ldTotRow.getCell(3).value = `${repSnap.leaseDetails.length} Lease(s)`;
         ['E', 'F', 'G', 'H', 'I'].forEach((col, i) => {
@@ -2761,17 +3131,227 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
             ldTotRow.getCell(c).font = { bold: true };
             ldTotRow.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
         }
-        applyTableBorders(discSheet, ldHdrRowNum, ldTotRow.number, 2, 10, [ldTotRow.number]);
+        applyTableBorders(bdSheet, ldHdrRowNum, ldTotRow.number, 2, 10, [ldTotRow.number]);
     }
-
-    addDiscRow({});
-    const discBackRow = addDiscRow({ item: 'Back to Lead Sheet' });
-    const discBackCell = discSheet.getCell(`B${discBackRow.number}`);
-    discBackCell.value = {
-        formula: `HYPERLINK("#'Lead Sheet'!A1","Back to Lead Sheet")`,
-        result: 'Back to Lead Sheet',
+    bdCursor++;
+    const bdBackCell = bdSheet.getCell(`B${bdCursor}`);
+    bdBackCell.value = {
+        formula: `HYPERLINK("#'Disclosures (Ind AS 116)'!A1","← Back to Disclosures (Ind AS 116)")`,
+        result: '← Back to Disclosures (Ind AS 116)',
     } as any;
-    discBackCell.font = { color: { argb: 'FF2563EB' }, underline: true };
+    bdBackCell.font = { color: { argb: 'FF2563EB' }, underline: true };
+
+    // ---------- Sheet N+0.75: Ind AS 118 (IFRS 18) P&L Category Mapping & MPM EBITDA Bridge ----------
+    const i118Sheet = workbook.addWorksheet('Ind AS 118 (IFRS 18)', {
+        properties: { tabColor: { argb: 'FF0D9488' } },
+        pageSetup: CLEAN_PAGE_SETUP,
+    });
+    writeSheetBanner(
+        i118Sheet,
+        `Ind AS 118 / IFRS 18 Lease Presentation & MPM EBITDA Bridge — As of ${formatDdMmYyyy(reportingDateIso)}`
+    );
+    [3, 46, 22, 22, 22, 42].forEach((w, idx) => { i118Sheet.getColumn(idx + 1).width = w; });
+
+    const i118Hdr = i118Sheet.getRow(4);
+    i118Hdr.getCell(2).value = 'Ind AS 118 / IFRS 18 Line Item';
+    i118Hdr.getCell(3).value = 'Cumulative Amount (INR)';
+    i118Hdr.getCell(4).value = 'Beginning Amount (INR)';
+    i118Hdr.getCell(5).value = 'Current Period Amount (INR)';
+    i118Hdr.getCell(6).value = 'Category / Statutory Reference';
+    styleHeaderRow(i118Sheet, 4, 2, 6, 'FF0F766E');
+
+    const i118Cum = repCum.indAs118Presentation!;
+    const i118Beg = repBeg?.indAs118Presentation ?? null;
+    const i118Cur = repCur.indAs118Presentation!;
+    let i118R = 5;
+    const addI118Section = (title: string, ref: string) => {
+        const r = i118Sheet.getRow(i118R++);
+        r.getCell(2).value = title;
+        r.getCell(6).value = ref;
+        for (let c = 2; c <= 6; c++) {
+            r.getCell(c).font = { name: FONT_NAME, size: 10, bold: true, color: { argb: 'FF134E4A' } };
+            r.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFCCFBF1' } };
+        }
+        return r;
+    };
+    const addI118Row = (
+        label: string,
+        cumVal: any,
+        begVal: any,
+        curVal: any,
+        note: string,
+        optsRow?: { bold?: boolean; fill?: string; isPct?: boolean }
+    ) => {
+        const r = i118Sheet.getRow(i118R++);
+        r.getCell(2).value = label;
+        r.getCell(3).value = cumVal;
+        r.getCell(4).value = begVal;
+        r.getCell(5).value = curVal;
+        r.getCell(6).value = note;
+        for (let c = 3; c <= 5; c++) {
+            r.getCell(c).numFmt = optsRow?.isPct ? '0.00%' : DISC_NUM_FMT;
+        }
+        if (optsRow?.bold || optsRow?.fill) {
+            for (let c = 2; c <= 6; c++) {
+                if (optsRow.bold) r.getCell(c).font = { name: FONT_NAME, size: 10, bold: true };
+                if (optsRow.fill) r.getCell(c).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: optsRow.fill } };
+            }
+        }
+        return r;
+    };
+
+    addI118Section('1. OPERATING CATEGORY — Lease Income & Expenses', 'Ind AS 118 / IFRS 18 Para 52 & 83');
+    const opDepRow = addI118Row(
+        'Less: Depreciation of Right-of-Use (ROU) Assets',
+        -i118Cum.operatingCategory.rouDepreciationExpense,
+        -(i118Beg?.operatingCategory.rouDepreciationExpense ?? 0),
+        -i118Cur.operatingCategory.rouDepreciationExpense,
+        'Operating expense (disaggregated by nature per Para 83)'
+    );
+    const opStRow = addI118Row(
+        'Less: Short-Term Lease Expense (Ind AS 116.5)',
+        -i118Cum.operatingCategory.shortTermLeaseExpense,
+        -(i118Beg?.operatingCategory.shortTermLeaseExpense ?? 0),
+        -i118Cur.operatingCategory.shortTermLeaseExpense,
+        'Operating expense (off-balance-sheet straight-line)'
+    );
+    const opLvRow = addI118Row(
+        'Less: Low-Value Asset Lease Expense (Ind AS 116.5)',
+        -i118Cum.operatingCategory.lowValueLeaseExpense,
+        -(i118Beg?.operatingCategory.lowValueLeaseExpense ?? 0),
+        -i118Cur.operatingCategory.lowValueLeaseExpense,
+        'Operating expense (off-balance-sheet straight-line)'
+    );
+    const opVarRow = addI118Row(
+        'Less: Variable Lease Payments Expense',
+        -i118Cum.operatingCategory.variableLeaseExpense,
+        -(i118Beg?.operatingCategory.variableLeaseExpense ?? 0),
+        -i118Cur.operatingCategory.variableLeaseExpense,
+        'Operating expense (Ind AS 116.53(e))'
+    );
+    const opModRow = addI118Row(
+        'Add / (Less): Gain / (Loss) on Lease Modifications',
+        i118Cum.operatingCategory.modificationGainLoss,
+        i118Beg?.operatingCategory.modificationGainLoss ?? 0,
+        i118Cur.operatingCategory.modificationGainLoss,
+        'Operating — operational contract derecognition'
+    );
+    const opTermRow = addI118Row(
+        'Add / (Less): Gain / (Loss) on Early Lease Terminations',
+        i118Cum.operatingCategory.terminationGainLoss,
+        i118Beg?.operatingCategory.terminationGainLoss ?? 0,
+        i118Cur.operatingCategory.terminationGainLoss,
+        'Operating — operational ROU/Liability exit'
+    );
+    const opSubRow = addI118Row(
+        'Add: Sublease Income (Operating & Finance Subleases)',
+        i118Cum.operatingCategory.subleaseIncome,
+        i118Beg?.operatingCategory.subleaseIncome ?? 0,
+        i118Cur.operatingCategory.subleaseIncome,
+        'Operating (note: head-lease interest stays in Financing)'
+    );
+    const opTotRow = addI118Row(
+        'Net Lease Impact in OPERATING PROFIT',
+        { formula: `SUM(C${opDepRow.number}:C${opSubRow.number})`, result: i118Cum.operatingCategory.netOperatingImpact },
+        { formula: `SUM(D${opDepRow.number}:D${opSubRow.number})`, result: i118Beg?.operatingCategory.netOperatingImpact ?? 0 },
+        { formula: `SUM(E${opDepRow.number}:E${opSubRow.number})`, result: i118Cur.operatingCategory.netOperatingImpact },
+        'Flows directly into mandatory Operating Profit subtotal',
+        { bold: true, fill: 'FFF1F5F9' }
+    );
+    i118R++;
+
+    addI118Section('2. FINANCING CATEGORY — Mandatory Type-2 Liability Interest & FX', 'Ind AS 118 / IFRS 18 Para 60–61 & B65');
+    const finIntRow = addI118Row(
+        'Less: Interest Expense on Lease Liabilities',
+        -i118Cum.financingCategory.leaseLiabilityInterestExpense,
+        -(i118Beg?.financingCategory.leaseLiabilityInterestExpense ?? 0),
+        -i118Cur.financingCategory.leaseLiabilityInterestExpense,
+        'Mandatory Financing (no offset vs sublease income)'
+    );
+    const finFxRow = addI118Row(
+        'Add / (Less): FX Gain / (Loss) on Lease Liabilities',
+        i118Cum.financingCategory.fxDifferencesOnLeaseLiability,
+        i118Beg?.financingCategory.fxDifferencesOnLeaseLiability ?? 0,
+        i118Cur.financingCategory.fxDifferencesOnLeaseLiability,
+        'Follows underlying Lease Liability category (Para B65)'
+    );
+    const finTotRow = addI118Row(
+        'Net Lease Impact in FINANCING CATEGORY',
+        { formula: `SUM(C${finIntRow.number}:C${finFxRow.number})`, result: i118Cum.financingCategory.netFinancingImpact },
+        { formula: `SUM(D${finIntRow.number}:D${finFxRow.number})`, result: i118Beg?.financingCategory.netFinancingImpact ?? 0 },
+        { formula: `SUM(E${finIntRow.number}:E${finFxRow.number})`, result: i118Cur.financingCategory.netFinancingImpact },
+        'Presented below Operating Profit & Profit Before Financing',
+        { bold: true, fill: 'FFFEF3C7' }
+    );
+    const pbtTotRow = addI118Row(
+        'TOTAL LEASE IMPACT ON PROFIT BEFORE TAX (Operating + Financing)',
+        { formula: `C${opTotRow.number}+C${finTotRow.number}`, result: Number((i118Cum.operatingCategory.netOperatingImpact + i118Cum.financingCategory.netFinancingImpact).toFixed(2)) },
+        { formula: `D${opTotRow.number}+D${finTotRow.number}`, result: Number(((i118Beg?.operatingCategory.netOperatingImpact ?? 0) + (i118Beg?.financingCategory.netFinancingImpact ?? 0)).toFixed(2)) },
+        { formula: `E${opTotRow.number}+E${finTotRow.number}`, result: Number((i118Cur.operatingCategory.netOperatingImpact + i118Cur.financingCategory.netFinancingImpact).toFixed(2)) },
+        'Reconciles 100% to Total Lease P&L in Disclosures (Ind AS 116)',
+        { bold: true, fill: 'FFEEF2FF' }
+    );
+    i118R++;
+
+    addI118Section('3. AUDITED MPM RECONCILIATION — Operating Profit to Pre-Ind AS 116 EBITDA', 'Ind AS 118 / IFRS 18 Para 121–125');
+    const mpmDepRow = addI118Row(
+        'Add Back: ROU Asset Depreciation (Non-Cash)',
+        { formula: `-C${opDepRow.number}`, result: i118Cum.mpmLeaseEbitdaBridge.rouDepreciationAddedBack },
+        { formula: `-D${opDepRow.number}`, result: i118Beg?.mpmLeaseEbitdaBridge.rouDepreciationAddedBack ?? 0 },
+        { formula: `-E${opDepRow.number}`, result: i118Cur.mpmLeaseEbitdaBridge.rouDepreciationAddedBack },
+        'Reverses Ind AS 116 ROU depreciation in Operating Profit'
+    );
+    const mpmMtRow = addI118Row(
+        'Less / (Add): Non-Cash Mod & Termination (Gain) / Loss',
+        { formula: `-(C${opModRow.number}+C${opTermRow.number})`, result: -i118Cum.mpmLeaseEbitdaBridge.nonCashModTermGainLossAdjusted },
+        { formula: `-(D${opModRow.number}+D${opTermRow.number})`, result: -(i118Beg?.mpmLeaseEbitdaBridge.nonCashModTermGainLossAdjusted ?? 0) },
+        { formula: `-(E${opModRow.number}+E${opTermRow.number})`, result: -i118Cur.mpmLeaseEbitdaBridge.nonCashModTermGainLossAdjusted },
+        'Removes non-cash derecognition / remeasurement P&L'
+    );
+    const mpmRentRow = addI118Row(
+        'Less: Cash Lease Payments on Capitalised Leases',
+        -i118Cum.mpmLeaseEbitdaBridge.leaseCashRentPaid,
+        -(i118Beg?.mpmLeaseEbitdaBridge.leaseCashRentPaid ?? 0),
+        -i118Cur.mpmLeaseEbitdaBridge.leaseCashRentPaid,
+        'Deducts actual contractual cash rent (Principal + Interest)'
+    );
+    const mpmNetRow = addI118Row(
+        'Net Lease Bridge (Operating Profit → Pre-Ind AS 116 EBITDA)',
+        { formula: `SUM(C${mpmDepRow.number}:C${mpmRentRow.number})`, result: i118Cum.mpmLeaseEbitdaBridge.netOperatingProfitToPreIndAs116EbitdaAdjust },
+        { formula: `SUM(D${mpmDepRow.number}:D${mpmRentRow.number})`, result: i118Beg?.mpmLeaseEbitdaBridge.netOperatingProfitToPreIndAs116EbitdaAdjust ?? 0 },
+        { formula: `SUM(E${mpmDepRow.number}:E${mpmRentRow.number})`, result: i118Cur.mpmLeaseEbitdaBridge.netOperatingProfitToPreIndAs116EbitdaAdjust },
+        'Single audited MPM footnote reconciliation (Para 123)',
+        { bold: true, fill: 'FFFEF3C7' }
+    );
+    const mpmTaxRateDec = i118Cur.mpmLeaseEbitdaBridge.applicableTaxRatePct / 100;
+    const mpmTaxRow = addI118Row(
+        `Income Tax Effect on MPM Lease Bridge (${i118Cur.mpmLeaseEbitdaBridge.applicableTaxRatePct.toFixed(1)}%)`,
+        { formula: `ROUND(C${mpmNetRow.number}*${mpmTaxRateDec},2)`, result: i118Cum.mpmLeaseEbitdaBridge.estimatedTaxEffectOnBridge },
+        { formula: `ROUND(D${mpmNetRow.number}*${mpmTaxRateDec},2)`, result: i118Beg?.mpmLeaseEbitdaBridge.estimatedTaxEffectOnBridge ?? 0 },
+        { formula: `ROUND(E${mpmNetRow.number}*${mpmTaxRateDec},2)`, result: i118Cur.mpmLeaseEbitdaBridge.estimatedTaxEffectOnBridge },
+        'Mandatory income tax effect disclosure per Para 123(c)'
+    );
+    i118R++;
+
+    addI118Section('4. AMENDED IND AS 7 / IAS 7 CASH FLOW STATEMENT MAPPING (CURRENT PERIOD)', 'Indirect Cash Flows start from Operating Profit');
+    const cfAmtRows: Array<[string, number, string]> = [
+        ['Lease Principal Repaid', repCur.cashFlowDisclosure.principalPaidFinancing, 'Financing Cash Outflow'],
+        ['Lease Interest Paid', repCur.cashFlowDisclosure.interestPaidFinancing, 'Financing Cash Outflow (Mandatory for General Corporates)'],
+        ['Short-Term, Low-Value & Variable Lease Payments', Number((repCur.cashFlowDisclosure.shortTermAndLowValueOperating + repCur.cashFlowDisclosure.variableLeasePaymentsOperating).toFixed(2)), 'Operating Cash Outflow'],
+        ['Total Cash Outflow for Leases (Ind AS 116.53(g))', repCur.cashFlowDisclosure.totalCashOutflowForLeases, 'Reconciles 100% to Cash Flow Disclosure'],
+    ];
+    cfAmtRows.forEach(([k, amt, cat], idx) => {
+        const isTot = idx === cfAmtRows.length - 1;
+        addI118Row(k, '', '', amt, cat, isTot ? { bold: true, fill: 'FFF1F5F9' } : undefined);
+    });
+    applyTableBorders(i118Sheet, 4, i118R - 1, 2, 6, [opTotRow.number, finTotRow.number, pbtTotRow.number, mpmNetRow.number, mpmTaxRow.number, i118R - 1]);
+    i118R++;
+    const i118Back = i118Sheet.getCell(`B${i118R}`);
+    i118Back.value = {
+        formula: `HYPERLINK("#'Disclosures (Ind AS 116)'!A1","← Back to Disclosures (Ind AS 116)")`,
+        result: '← Back to Disclosures (Ind AS 116)',
+    } as any;
+    i118Back.font = { color: { argb: 'FF2563EB' }, underline: true };
 
     // ---------- Sheet N+1: FY-by-FY Disclosures (Year wise Summary — Col B..J, Row 4 Header) ----------
     const fyBuckets = new Map<string, {
@@ -2799,6 +3379,8 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         const tabName = workbook.worksheets[2 + lIndex]?.name || `Lease ${lIndex + 1}`;
         const esc = tabName.replace(/'/g, "''");
         const sched = Array.isArray(lease.schedule) ? lease.schedule : [];
+        const isEx = Boolean(lease.isExempt) || (sched.length > 0 && Boolean(sched[0].isExemptExpense));
+        if (isEx) return; // Exempt leases are off-BS operating expenses, not Liability/ROU amortisation
         const rowsByFy = new Map<string, {
             intRows: number[];
             depRows: number[];
@@ -2899,6 +3481,8 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
             const tabName = workbook.worksheets[2 + lIndex]?.name || `Lease ${lIndex + 1}`;
             const esc = tabName.replace(/'/g, "''");
             const sched = Array.isArray(lease.schedule) ? lease.schedule : [];
+            const isEx = Boolean(lease.isExempt) || (sched.length > 0 && Boolean(sched[0].isExemptExpense));
+            if (isEx) return;
             const commD = lease.commencementDate ? parseIsoDateUTC(lease.commencementDate) : null;
             if (commD && b.fyEndDate < commD) return;
             let lastIdx = -1;
@@ -3004,6 +3588,8 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         const tabName = workbook.worksheets[2 + lIndex]?.name || `Lease ${lIndex + 1}`;
         const esc = tabName.replace(/'/g, "''");
         const sched = Array.isArray(lease.schedule) ? lease.schedule : [];
+        const isEx = Boolean(lease.isExempt) || (sched.length > 0 && Boolean(sched[0].isExemptExpense));
+        if (isEx) return; // Exempt leases are off-BS operating expenses, not Liability/ROU amortisation
         const leaseId = sanitizeExcelText(lease.id || `LSE-${String(lIndex + 1).padStart(3, '0')}`);
         const leaseTitle = sanitizeExcelText(lease.title || `Lease ${lIndex + 1}`);
 
@@ -3246,6 +3832,7 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         cell.font = { name: FONT_NAME, size: 10, bold: true, color: { argb: colorArgb }, underline: true };
     };
     addLeadJump('Disclosures (Ind AS 116)', 'Open Ind AS 116 Disclosures Pack →', 'FF4F46E5');
+    addLeadJump('Breakdown Schedules', 'Open Asset-Class & Lease-wise Breakdowns →', 'FF475569');
     addLeadJump('FY-by-FY Disclosures', 'Open FY-by-FY Disclosures Summary →', 'FF0284C7');
     if (hasEventsSheet) {
         addLeadJump('Terminations & Amendments', 'Open Terminations & Amendments Impact →', 'FFDC2626');
@@ -3289,6 +3876,8 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
         ['Lead Sheet', 4],
         ['Consolidated Schedule', 5],
         ['Disclosures (Ind AS 116)', 4],
+        ['Breakdown Schedules', 5],
+        ['Ind AS 118 (IFRS 18)', 4],
         ['FY-by-FY Disclosures', 4],
         ['Terminations & Amendments', 5],
     ]);
@@ -3301,4 +3890,168 @@ export async function generatePortfolioExcel(opts: PortfolioExportOptions): Prom
 
     const buffer = await workbook.xlsx.writeBuffer();
     return new Uint8Array(buffer);
+}
+
+/**
+ * Enterprise Compact Mode (>150 leases up to 5,000 leases):
+ * Avoids Excel tab limits & Node memory spikes by producing a clean 3-sheet workbook:
+ *  1. Lead Sheet (all leases summary + totals)
+ *  2. Disclosures (Ind AS 116) — powered by generateReportingSnapshot (Single Source of Truth)
+ *  3. All_Lease_Schedules — unified tabular schedule across the entire portfolio
+ */
+async function generateCompactEnterprisePortfolioExcel(opts: PortfolioExportOptions): Promise<Uint8Array> {
+    const workbook = new ExcelJS.Workbook();
+    workbook.creator = 'Fintools — Ind AS 116 / IFRS 16 Enterprise Engine';
+    workbook.created = new Date();
+
+    const reportingDateIso = formatIsoDateUTC(parseIsoDateUTC(opts.reportingDate));
+    const taxRate = opts.taxRate ?? 25.0;
+    const leasesForRep: LeaseForReporting[] = opts.leases.map((l, idx) => ({
+        id: l.id || `LSE-${idx + 1}`,
+        title: l.title,
+        scope: l.scope || 'PROPERTY',
+        status: l.status || 'ACTIVE',
+        paymentFrequency: l.paymentFrequency || 'MONTHLY',
+        paymentTiming: l.paymentTiming || 'END',
+        termMonths: l.termMonths,
+        monthlyPayment: l.monthlyPayment,
+        discountRate: l.discountRate,
+        initialLiability: l.initialLiability,
+        initialROU: l.initialROU,
+        commencementDate: l.commencementDate,
+        endDate: l.endDate,
+        taxRate,
+        isExempt: Boolean(l.isExempt),
+        exemptionType: l.exemptionType || 'NONE',
+        terminationDate: l.terminationDate,
+        terminationReason: l.terminationReason,
+        terminationGainLoss: l.terminationGainLoss,
+        modificationHistory: l.modificationHistory,
+        schedule: l.schedule || [],
+    }));
+    const snapResult = generateReportingSnapshot(reportingDateIso, leasesForRep, opts.periodStartDate);
+    const snap = snapResult.summary;
+
+    // 1. Lead Sheet
+    const leadSheet = workbook.addWorksheet('Lead Sheet', {
+        properties: { tabColor: { argb: 'FF4F46E5' } },
+        pageSetup: CLEAN_PAGE_SETUP,
+    });
+    leadSheet.addRow([
+        'Lease ID', 'Contract Title', 'Scope', 'Status', 'Commencement', 'Term (Mo)',
+        'IBR (%)', 'Exempt?', 'Closing ROU', 'Closing Liability', 'Period Interest', 'Period Depreciation',
+    ]);
+    leadSheet.getRow(1).eachCell(c => {
+        c.font = { name: FONT_NAME, size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+        c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    });
+    const byId = new Map(snapResult.leaseDetails.map(b => [b.id, b]));
+    opts.leases.forEach((l, idx) => {
+        const id = l.id || `LSE-${idx + 1}`;
+        const b = byId.get(id);
+        const row = leadSheet.addRow([
+            sanitizeExcelText(id),
+            sanitizeExcelText(l.title),
+            l.scope || 'PROPERTY',
+            l.status || 'ACTIVE',
+            l.commencementDate ? formatDdMmYyyy(l.commencementDate) : '',
+            l.termMonths,
+            safeNum(l.discountRate) / 100,
+            l.isExempt ? (l.exemptionType || 'EXEMPT') : 'No',
+            b?.closingROU ?? 0,
+            b?.closingLiability ?? 0,
+            b?.interestForPeriod ?? 0,
+            b?.depreciationForPeriod ?? 0,
+        ]);
+        row.getCell(7).numFmt = '0.00%';
+        [9, 10, 11, 12].forEach(c => { row.getCell(c).numFmt = DISC_NUM_FMT; });
+    });
+    const lastLeadRow = opts.leases.length + 1;
+    const totRow = leadSheet.addRow([
+        'TOTAL', `${opts.leases.length} Leases`, '', '', '', '', '', '',
+        { formula: `SUM(I2:I${lastLeadRow})`, result: snap.totalClosingROU },
+        { formula: `SUM(J2:J${lastLeadRow})`, result: snap.totalClosingLiability },
+        { formula: `SUM(K2:K${lastLeadRow})`, result: snap.totalInterestForPeriod },
+        { formula: `SUM(L2:L${lastLeadRow})`, result: snap.totalDepreciationForPeriod },
+    ]);
+    totRow.eachCell((c, idx) => {
+        c.font = { name: FONT_NAME, size: 10, bold: true };
+        c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+        if (idx >= 9) c.numFmt = DISC_NUM_FMT;
+    });
+
+    // 2. Disclosures (Ind AS 116)
+    const discSheet = workbook.addWorksheet('Disclosures (Ind AS 116)', {
+        properties: { tabColor: { argb: 'FF0F172A' } },
+        pageSetup: CLEAN_PAGE_SETUP,
+    });
+    discSheet.addRow(['Statutory Disclosure Line Item', 'Amount (INR)', 'Ind AS 116 Reference']);
+    discSheet.getRow(1).eachCell(c => {
+        c.font = { name: FONT_NAME, size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+        c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    });
+    const discRows: Array<[string, number, string]> = [
+        ['Right-of-Use (ROU) Assets — Closing Carrying Amount', snap.totalClosingROU, 'Ind AS 116.47 / Schedule III'],
+        ['Total Lease Liabilities — Closing Carrying Amount', snap.totalClosingLiability, 'Ind AS 116.47 / Schedule III'],
+        ['  Current Lease Liabilities (Due <= 12 Months)', snap.totalCurrentLeaseLiability, 'Schedule III'],
+        ['  Non-Current Lease Liabilities (Due > 12 Months)', snap.totalNonCurrentLeaseLiability, 'Schedule III'],
+        ['Interest Expense on Lease Liabilities', snap.totalInterestForPeriod, 'Ind AS 116.53(b)'],
+        ['Depreciation Expense on ROU Assets', snap.totalDepreciationForPeriod, 'Ind AS 116.53(a)'],
+        ['Short-Term Lease Expense (Exempt)', snap.totalShortTermLeaseExpense, 'Ind AS 116.53(c)'],
+        ['Low-Value Lease Expense (Exempt)', snap.totalLowValueLeaseExpense, 'Ind AS 116.53(d)'],
+        ['Gain / (Loss) on Early Lease Terminations', snap.totalGainLossOnTermination, 'Ind AS 116.46(a)'],
+        ['Gain / (Loss) on Lease Modifications', snap.totalGainLossOnModification, 'Ind AS 116.46'],
+        ['Total Cash Outflow for Leases', snap.cashFlowDisclosure.totalCashOutflowForLeases, 'Ind AS 116.53(g)'],
+        ['Weighted-Average Incremental Borrowing Rate (%)', snap.weightedAverageDiscountRate, 'Ind AS 116.59'],
+        ['Weighted-Average Remaining Lease Term (Years)', snap.weightedAverageRemainingTermYears, 'Ind AS 116.59'],
+        ['Deferred Tax Asset / (Liability) — Net (Ind AS 12)', snap.netDeferredTax, 'Ind AS 12.22A'],
+    ];
+    discRows.forEach(([label, val, ref]) => {
+        const r = discSheet.addRow([label, val, ref]);
+        r.getCell(2).numFmt = DISC_NUM_FMT;
+    });
+    discSheet.getColumn(1).width = 52;
+    discSheet.getColumn(2).width = 22;
+    discSheet.getColumn(3).width = 30;
+
+    // 3. All_Lease_Schedules (Unified flat schedule sheet)
+    const schedSheet = workbook.addWorksheet('All_Lease_Schedules', {
+        properties: { tabColor: { argb: 'FF10B981' } },
+        pageSetup: CLEAN_PAGE_SETUP,
+    });
+    schedSheet.addRow([
+        'Lease ID', 'Contract Title', 'Period', 'Date', 'Opening Liab', 'Payment',
+        'Interest', 'Principal', 'Closing Liab', 'Opening ROU', 'Depreciation', 'Closing ROU', 'Exempt / Term Note',
+    ]);
+    schedSheet.getRow(1).eachCell(c => {
+        c.font = { name: FONT_NAME, size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+        c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF065F46' } };
+    });
+    opts.leases.forEach((l, idx) => {
+        const id = sanitizeExcelText(l.id || `LSE-${idx + 1}`);
+        const title = sanitizeExcelText(l.title);
+        (l.schedule || []).forEach(r => {
+            const pay = safeNum(r.payment);
+            const intr = safeNum(r.interest);
+            const princ = r.isTerminationRow ? safeNum(r.openingBalance) : Math.max(0, pay - intr);
+            const note = r.isTerminationRow
+                ? 'TERMINATED'
+                : (r.isExemptExpense ? `EXEMPT (${l.exemptionType || 'SL'})` : '');
+            const row = schedSheet.addRow([
+                id, title, r.period, r.date ? formatDdMmYyyy(r.date) : '',
+                safeNum(r.openingBalance), pay, intr, princ, safeNum(r.closingBalance),
+                safeNum(r.openingRou), safeNum(r.depreciation), safeNum(r.closingRou), note,
+            ]);
+            for (let c = 5; c <= 12; c++) row.getCell(c).numFmt = ACCT_NUM_FMT;
+        });
+    });
+
+    applyWorkbookTypographyAndGridlines(workbook, new Map([
+        ['Lead Sheet', 1],
+        ['Disclosures (Ind AS 116)', 1],
+        ['All_Lease_Schedules', 1],
+    ]));
+
+    const buf = await workbook.xlsx.writeBuffer();
+    return new Uint8Array(buf);
 }

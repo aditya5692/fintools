@@ -227,7 +227,55 @@ class LeaseApiService {
         if (reason != null && reason.isNotEmpty) 'reason': reason,
       }),
     );
-    return jsonDecode(response.body) as Map<String, dynamic>;
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception(
+        decoded['message'] ?? decoded['error'] ?? 'HTTP ${response.statusCode}',
+      );
+    }
+    return decoded;
+  }
+
+  /// Fetch active ICFR Period Close Locks from backend
+  static Future<Map<String, dynamic>> fetchPeriodLocks() async {
+    final uri = Uri.parse('$apiRoot/period-locks');
+    final response = await http.get(uri, headers: await authHeaders());
+    if (response.statusCode == 200) {
+      return jsonDecode(response.body) as Map<String, dynamic>;
+    }
+    throw Exception('Could not fetch period locks: ${response.body}');
+  }
+
+  /// Batched bulk persistence (`POST /api/leases/bulk-create`) to avoid rate-limit storms
+  static Future<Map<String, dynamic>> bulkCreateLeases(
+    List<Map<String, dynamic>> leases,
+  ) async {
+    final uri = Uri.parse('$baseUrl/bulk-create');
+    final response = await http.post(
+      uri,
+      headers: await authHeaders(),
+      body: jsonEncode({'leases': leases}),
+    );
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    if (response.statusCode == 201 || response.statusCode == 200) {
+      return decoded;
+    }
+    throw Exception(
+      decoded['message'] ?? decoded['error'] ?? 'Bulk create failed (${response.statusCode})',
+    );
+  }
+
+  /// Lazy-load active schedule for a single lease (enterprise scalability)
+  static Future<List<Map<String, dynamic>>> fetchLeaseSchedule(String id) async {
+    final uri = Uri.parse('$baseUrl/$id/schedule');
+    final response = await http.get(uri, headers: await authHeaders());
+    if (response.statusCode == 200) {
+      final body = jsonDecode(response.body) as Map<String, dynamic>;
+      return ((body['schedule'] as List?) ?? const [])
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+    }
+    throw Exception('Could not load schedule: ${response.body}');
   }
 
   /// Bulk upload: sends parsed lease rows to backend for batch calculation
@@ -254,6 +302,8 @@ class LeaseApiService {
     double? initialLiability,
     double? initialROU,
     String? status,
+    bool? isExempt,
+    String? exemptionType,
     DateTime? terminationDate,
     String? terminationReason,
     double? terminationGainLoss,
@@ -269,6 +319,9 @@ class LeaseApiService {
       if (initialLiability != null) 'initialLiability': initialLiability,
       if (initialROU != null) 'initialROU': initialROU,
       if (status != null) 'status': status,
+      if (isExempt != null) 'isExempt': isExempt,
+      if (exemptionType != null && exemptionType.isNotEmpty)
+        'exemptionType': exemptionType,
       if (terminationDate != null)
         'terminationDate': toIsoDateString(terminationDate),
       if (terminationReason != null && terminationReason.isNotEmpty)
@@ -404,6 +457,7 @@ class LeaseApiService {
     String modificationType = 'MODIFICATION_REVISED_IBR',
     String paymentFrequency = 'MONTHLY',
     String paymentTiming = 'END',
+    int? paymentDayOfMonth,
     String ibrType = 'ANNUALISED',
     double decreaseInScopePercentage = 0,
     double impairmentAmount = 0,
@@ -422,6 +476,7 @@ class LeaseApiService {
         'modificationType': modificationType,
         'paymentFrequency': paymentFrequency,
         'paymentTiming': paymentTiming,
+        if (paymentDayOfMonth != null) 'paymentDayOfMonth': paymentDayOfMonth,
         'ibrType': ibrType,
         'scopeDecreasePercentage': decreaseInScopePercentage,
         'impairmentAmount': impairmentAmount,

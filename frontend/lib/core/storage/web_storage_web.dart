@@ -18,6 +18,38 @@ void writeLocalStorage(String key, String value) {
   }
 }
 
+void removeLocalStorage(String key) {
+  try {
+    html.window.localStorage.remove(key);
+  } catch (_) {
+    // Ignore storage errors
+  }
+}
+
+String? readSessionStorage(String key) {
+  try {
+    return html.window.sessionStorage[key];
+  } catch (_) {
+    return null;
+  }
+}
+
+void writeSessionStorage(String key, String value) {
+  try {
+    html.window.sessionStorage[key] = value;
+  } catch (_) {
+    // Ignore storage quota errors
+  }
+}
+
+void removeSessionStorage(String key) {
+  try {
+    html.window.sessionStorage.remove(key);
+  } catch (_) {
+    // Ignore storage errors
+  }
+}
+
 void triggerBrowserDownload(
   Uint8List bytes,
   String filename,

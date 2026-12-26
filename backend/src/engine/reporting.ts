@@ -157,6 +157,48 @@ export interface FxDisclosureSummary {
     rouFxDifference: number; // Always 0 per Ind AS 21.23(b) (non-monetary asset at historical rate)
 }
 
+export interface IndAs118PresentationSummary {
+    standardLabel: string;
+    operatingCategory: {
+        rouDepreciationExpense: number;
+        shortTermLeaseExpense: number;
+        lowValueLeaseExpense: number;
+        variableLeaseExpense: number;
+        modificationGainLoss: number;
+        terminationGainLoss: number;
+        subleaseIncome: number;
+        netOperatingImpact: number;
+    };
+    financingCategory: {
+        leaseLiabilityInterestExpense: number;
+        fxDifferencesOnLeaseLiability: number;
+        netFinancingImpact: number;
+    };
+    investingCategory: {
+        securityDepositInterestIncome: number;
+        netInvestingImpact: number;
+    };
+    mpmLeaseEbitdaBridge: {
+        rouDepreciationAddedBack: number;
+        operatingLeaseExpensesRetained: number;
+        nonCashModTermGainLossAdjusted: number;
+        leaseCashRentPaid: number;
+        netOperatingProfitToPreIndAs116EbitdaAdjust: number;
+        applicableTaxRatePct: number;
+        estimatedTaxEffectOnBridge: number;
+    };
+    cashFlowClassification: {
+        startingSubtotal: string;
+        leaseInterestPaidCategory: string;
+        leasePrincipalPaidCategory: string;
+        shortTermLowValuePaidCategory: string;
+    };
+    depreciationByAssetClass: Array<{
+        assetClass: string;
+        depreciationForPeriod: number;
+    }>;
+}
+
 export interface ReportingSummary {
     reportingDate: string;
     periodStartDate?: string;
@@ -198,6 +240,8 @@ export interface ReportingSummary {
     totalDeferredTaxLiability: number;
     netDeferredTax: number;
     totalTemporaryTimingDifference: number;
+    // Ind AS 118 / IFRS 18 P&L Categories, MPM EBITDA Bridge & Amended Ind AS 7 Cash Flow Map
+    indAs118Presentation?: IndAs118PresentationSummary;
     // 3-Column Comparative / Cumulative Audit Snapshot (Cumulative | Beginning | Current Period)
     comparative?: {
         priorCutoffDate: string | null;
@@ -467,6 +511,70 @@ function computeReportingSnapshotCore(
     const netDeferredTax = round2(totalDeferredTaxAsset - totalDeferredTaxLiability);
     const totalTemporaryTimingDifference = round2(totalClosingLiability - totalClosingROU);
 
+    const totalDepForPeriodVal = sum(leaseDetails.map(d => d.depreciationForPeriod));
+    const modGLVal = modGainLossTotal.toDecimalPlaces(2).toNumber();
+    const termGLVal = totalGainLossOnTerminationDec.toDecimalPlaces(2).toNumber();
+    const fxDiffVal = liabFx.toDecimalPlaces(2).toNumber();
+    const effectiveTaxRatePct = leases.find(l => l.taxRate != null)?.taxRate ?? 25.0;
+    const rouByClassList = Array.from(classMap.values());
+    const netOpImpact = round2(
+        -totalDepForPeriodVal -
+        totalShortTermLeaseExpense -
+        totalLowValueLeaseExpense -
+        totalVariableLeaseExpense +
+        modGLVal +
+        termGLVal +
+        totalSubleaseIncome
+    );
+    const netFinImpact = round2(-totalInterestForPeriod + fxDiffVal);
+    const nonCashModTerm = round2(modGLVal + termGLVal);
+    const mpmAdjust = round2(totalDepForPeriodVal - nonCashModTerm - totalPaymentForPeriod);
+    const mpmTaxEffect = round2(mpmAdjust * (effectiveTaxRatePct / 100));
+
+    const indAs118Presentation: IndAs118PresentationSummary = {
+        standardLabel: 'Ind AS 118 / IFRS 18 (Effective FY 2027-28; FY 2026-27 Comparative)',
+        operatingCategory: {
+            rouDepreciationExpense: totalDepForPeriodVal,
+            shortTermLeaseExpense: totalShortTermLeaseExpense,
+            lowValueLeaseExpense: totalLowValueLeaseExpense,
+            variableLeaseExpense: totalVariableLeaseExpense,
+            modificationGainLoss: modGLVal,
+            terminationGainLoss: termGLVal,
+            subleaseIncome: totalSubleaseIncome,
+            netOperatingImpact: netOpImpact,
+        },
+        financingCategory: {
+            leaseLiabilityInterestExpense: totalInterestForPeriod,
+            fxDifferencesOnLeaseLiability: fxDiffVal,
+            netFinancingImpact: netFinImpact,
+        },
+        investingCategory: {
+            securityDepositInterestIncome: 0,
+            netInvestingImpact: 0,
+        },
+        mpmLeaseEbitdaBridge: {
+            rouDepreciationAddedBack: totalDepForPeriodVal,
+            operatingLeaseExpensesRetained: round2(
+                totalShortTermLeaseExpense + totalLowValueLeaseExpense + totalVariableLeaseExpense
+            ),
+            nonCashModTermGainLossAdjusted: nonCashModTerm,
+            leaseCashRentPaid: totalPaymentForPeriod,
+            netOperatingProfitToPreIndAs116EbitdaAdjust: mpmAdjust,
+            applicableTaxRatePct: effectiveTaxRatePct,
+            estimatedTaxEffectOnBridge: mpmTaxEffect,
+        },
+        cashFlowClassification: {
+            startingSubtotal: 'Operating Profit (Amended Ind AS 7 / IAS 7)',
+            leaseInterestPaidCategory: 'Financing Cash Outflow (Mandatory for General Corporates)',
+            leasePrincipalPaidCategory: 'Financing Cash Outflow',
+            shortTermLowValuePaidCategory: 'Operating Cash Outflow',
+        },
+        depreciationByAssetClass: rouByClassList.map(ac => ({
+            assetClass: ac.assetClass,
+            depreciationForPeriod: ac.depreciationForPeriod,
+        })),
+    };
+
     const summary: ReportingSummary = {
         reportingDate,
         ...(periodStartDate ? { periodStartDate } : {}),
@@ -483,31 +591,31 @@ function computeReportingSnapshotCore(
         totalPaymentForPeriod,
         totalOpeningROU: sum(leaseDetails.map(d => d.openingROU)),
         totalClosingROU,
-        totalDepreciationForPeriod: sum(leaseDetails.map(d => d.depreciationForPeriod)),
+        totalDepreciationForPeriod: totalDepForPeriodVal,
         totalCumulativeInterest: sum(leaseDetails.map(d => d.cumulativeInterest)),
         totalCumulativeDepreciation: sum(leaseDetails.map(d => d.cumulativeDepreciation)),
         totalShortTermLeaseExpense,
         totalLowValueLeaseExpense,
         totalVariableLeaseExpense,
         totalSubleaseIncome,
-        totalGainLossOnModification: modGainLossTotal.toDecimalPlaces(2).toNumber(),
-        totalGainLossOnTermination: totalGainLossOnTerminationDec.toDecimalPlaces(2).toNumber(),
-        totalFxTranslationDifference: liabFx.toDecimalPlaces(2).toNumber(),
+        totalGainLossOnModification: modGLVal,
+        totalGainLossOnTermination: termGLVal,
+        totalFxTranslationDifference: fxDiffVal,
         modificationsSummary: {
             eventCount: modEventCount,
             liabilityAdjustment: liabModifications.toDecimalPlaces(2).toNumber(),
             rouAdjustment: rouModificationsTotal.toDecimalPlaces(2).toNumber(),
-            gainLossPnl: modGainLossTotal.toDecimalPlaces(2).toNumber(),
+            gainLossPnl: modGLVal,
         },
         terminationsSummary: {
             leaseCount: termLeaseCount,
             liabilityDerecognized: liabTerminations.toDecimalPlaces(2).toNumber(),
             rouDerecognized: rouTerminationsTotal.toDecimalPlaces(2).toNumber(),
             penaltyPaid: totalTerminationPenaltyDec.toDecimalPlaces(2).toNumber(),
-            gainLossPnl: totalGainLossOnTerminationDec.toDecimalPlaces(2).toNumber(),
+            gainLossPnl: termGLVal,
         },
         fxSummary: {
-            liabilityFxDifference: liabFx.toDecimalPlaces(2).toNumber(),
+            liabilityFxDifference: fxDiffVal,
             rouFxDifference: 0,
         },
         totalUncommencedLeaseCommitments: sum(leaseDetails.map(d => d.uncommencedCommitment)),
@@ -527,13 +635,13 @@ function computeReportingSnapshotCore(
             lessFutureFinanceCharges: totalFutureFinanceCharges,
             presentValueOfLeaseLiability: totalClosingLiability,
         },
-        rouRollForwardByAssetClass: Array.from(classMap.values()),
+        rouRollForwardByAssetClass: rouByClassList,
         liabilityReconciliation: {
             openingLiability: liabOpening.toDecimalPlaces(2).toNumber(),
             additions: liabAdditions.toDecimalPlaces(2).toNumber(),
             interestAccretion: totalInterestForPeriod,
             modifications: liabModifications.toDecimalPlaces(2).toNumber(),
-            fxTranslationDifference: liabFx.toDecimalPlaces(2).toNumber(),
+            fxTranslationDifference: fxDiffVal,
             cashPayments: totalLiabilityCashPayments,
             terminationsDerecognized: liabTerminations.toDecimalPlaces(2).toNumber(),
             closingLiability: totalClosingLiability,
@@ -556,6 +664,7 @@ function computeReportingSnapshotCore(
         totalDeferredTaxLiability,
         netDeferredTax,
         totalTemporaryTimingDifference,
+        indAs118Presentation,
     };
 
     return { summary, leaseDetails };

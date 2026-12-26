@@ -1152,7 +1152,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
         journals: result['journals'] is Map
             ? Map<String, dynamic>.from(result['journals'] as Map)
             : null,
-        commencementDate: parsedPossession ?? data.commencementDate,
+        commencementDate: data.commencementDate,
         endDate: parsedEnd ??
             (summary['endDate'] != null
                 ? parseFlexibleDate(summary['endDate'].toString())
@@ -1239,12 +1239,18 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('Downloaded 2-sheet Excel template (Leases + Rent_Slabs)'),
+          content: Text('Downloaded Excel template (Leases + Rent_Slabs + Instructions)'),
           backgroundColor: Color(0xFF10B981),
         ),
       );
-    } catch (_) {
-      LeaseApiService.downloadTemplate();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Could not download Excel template: $e'),
+          backgroundColor: Colors.red,
+        ),
+      );
     }
   }
 
@@ -1278,7 +1284,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
       final parsed = await LeaseApiService.parseBulkWorkbook(
         fileName: file.name,
         fileBase64: isCsv ? null : base64Encode(file.bytes!),
-        csvText: isCsv ? utf8.decode(file.bytes!) : null,
+        csvText: isCsv ? utf8.decode(file.bytes!, allowMalformed: true) : null,
       );
 
       final leases = ((parsed['leases'] as List?) ?? [])
@@ -1290,6 +1296,22 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
       final slabCount = ((parsed['slabCount'] as num?) ?? 0).toInt();
 
       final portfolio = ref.read(leaseContractsProvider);
+      final existingRefs = portfolio
+          .map((c) => c.contractReference.trim().toUpperCase())
+          .where((s) => s.isNotEmpty)
+          .toSet();
+      final existingTitles = portfolio
+          .map((c) => c.title.trim().toLowerCase())
+          .toSet();
+      for (final l in leases) {
+        final refCode = (l['contractReference'] ?? l['leaseId'] ?? '').toString().trim().toUpperCase();
+        final t = (l['title'] ?? '').toString().trim().toLowerCase();
+        if (refCode.isNotEmpty && existingRefs.contains(refCode)) {
+          warnings.add('Duplicate Contract Reference "$refCode" (${l['title']}) already exists in your portfolio.');
+        } else if (t.isNotEmpty && existingTitles.contains(t)) {
+          warnings.add('Duplicate Lease Title "${l['title']}" already exists in your portfolio.');
+        }
+      }
       final maxLimit = subData.currentPlan.maxLeases;
       if (portfolio.length + leases.length > maxLimit) {
         if (!mounted) return;
@@ -1426,6 +1448,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
       final apiResults = await LeaseApiService.bulkCalculate(leases);
 
       final newContracts = <LeaseContractModel>[];
+      final failedRows = <String>[];
       for (var i = 0; i < apiResults.length; i++) {
         final res = apiResults[i];
         if (res['status'] == 'success') {
@@ -1461,11 +1484,21 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
               .map((s) => RentSlabModel.fromJson(Map<String, dynamic>.from(s as Map)))
               .toList();
 
+          final parsedEscRate = ((res['escalationRate'] ?? raw['escalationRate']) as num?)?.toDouble() ?? 0.0;
+          final rawMode = (res['rentScheduleMode'] ?? raw['rentScheduleMode'])?.toString().toUpperCase();
+          final resolvedMode = slabModels.isNotEmpty
+              ? 'CUSTOM_SLABS'
+              : (rawMode != null && rawMode.isNotEmpty
+                  ? rawMode
+                  : (parsedEscRate > 0 ? 'PERCENT_ESCALATION' : 'FIXED'));
+
           newContracts.add(
             LeaseContractModel(
               title: res['title']?.toString() ?? 'Imported Lease',
               contractReference: res['contractReference']?.toString() ?? '',
               vendor: res['vendor']?.toString() ?? raw['vendor']?.toString() ?? '',
+              lessee: (res['lessee'] ?? raw['lessee'])?.toString(),
+              currency: (res['currency'] ?? raw['currency'] ?? 'INR').toString().toUpperCase(),
               termMonths: ((res['termMonths'] as num?) ?? 36).toInt(),
               monthlyPayment: ((res['monthlyPayment'] as num?) ?? 0).toDouble(),
               discountRate: ((res['discountRate'] as num?) ?? 0).toDouble(),
@@ -1474,16 +1507,25 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
               schedule: (res['schedule'] as List)
                   .map((e) => Map<String, dynamic>.from(e as Map))
                   .toList(),
+              securityDepositSchedule: ((res['securityDepositSchedule'] as List?) ?? const [])
+                  .map((e) => Map<String, dynamic>.from(e as Map))
+                  .toList(),
+              restorationSchedule: ((res['restorationSchedule'] as List?) ?? const [])
+                  .map((e) => Map<String, dynamic>.from(e as Map))
+                  .toList(),
               commencementDate: parseFlexibleDate(
                 (res['commencementDate'] ?? raw['commencementDate'])?.toString(),
               ) ?? DateTime.now(),
               endDate: parseFlexibleDate(
                 (res['endDate'] ?? raw['endDate'])?.toString(),
               ),
-              rentScheduleMode: slabModels.isNotEmpty ? 'CUSTOM_SLABS' : 'FIXED',
+              possessionDate: parseFlexibleDate(
+                (res['possessionDate'] ?? raw['possessionDate'])?.toString(),
+              ),
+              rentScheduleMode: resolvedMode,
               rentSlabs: slabModels,
               advanceAdjustedPeriods:
-                  ((res['advanceAdjustedPeriods'] as num?) ?? 0).toInt(),
+                  ((res['advanceAdjustedPeriods'] ?? raw['advanceAdjustedPeriods']) as num?)?.toInt() ?? 0,
               scope: (res['scope'] ?? raw['scope'] ?? 'PROPERTY').toString().toUpperCase(),
               paymentFrequency:
                   (res['paymentFrequency'] ?? raw['paymentFrequency'] ?? 'MONTHLY')
@@ -1493,28 +1535,116 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                   (res['paymentTiming'] ?? raw['paymentTiming'] ?? 'END')
                       .toString()
                       .toUpperCase(),
+              paymentDayOfMonth: ((res['paymentDayOfMonth'] ?? raw['paymentDayOfMonth']) as num?)?.toInt(),
               ibrType: (res['ibrType'] ?? raw['ibrType'] ?? 'ANNUALISED')
                   .toString()
                   .toUpperCase(),
-              securityDeposit: ((res['securityDeposit'] as num?) ?? 0).toDouble(),
-              initialDirectCosts: ((res['initialDirectCosts'] as num?) ?? 0).toDouble(),
-              leaseIncentives: ((res['leaseIncentives'] as num?) ?? 0).toDouble(),
-              restorationCosts: ((res['restorationCosts'] as num?) ?? 0).toDouble(),
+              escalationRate: parsedEscRate,
+              escalationFrequencyMonths:
+                  ((res['escalationFrequencyMonths'] ?? raw['escalationFrequencyMonths']) as num?)?.toInt() ?? 12,
+              rentFreePeriods:
+                  ((res['rentFreePeriods'] ?? raw['rentFreePeriods']) as num?)?.toInt() ?? 0,
+              securityDeposit: ((res['securityDeposit'] ?? raw['securityDeposit']) as num?)?.toDouble() ?? 0.0,
+              securityDepositRate: ((res['securityDepositRate'] ?? raw['securityDepositRate']) as num?)?.toDouble(),
+              prepaidLeasePayments:
+                  ((res['prepaidLeasePayments'] ?? raw['prepaidLeasePayments']) as num?)?.toDouble() ?? 0.0,
+              initialDirectCosts: ((res['initialDirectCosts'] ?? raw['initialDirectCosts']) as num?)?.toDouble() ?? 0.0,
+              leaseIncentives: ((res['leaseIncentives'] ?? raw['leaseIncentives']) as num?)?.toDouble() ?? 0.0,
+              restorationCosts: ((res['restorationCosts'] ?? raw['restorationCosts']) as num?)?.toDouble() ?? 0.0,
+              restorationDiscountRate:
+                  ((res['restorationDiscountRate'] ?? raw['restorationDiscountRate']) as num?)?.toDouble(),
+              nonLeaseComponent:
+                  ((res['nonLeaseComponent'] ?? raw['nonLeaseComponent']) as num?)?.toDouble() ?? 0.0,
+              combineNonLeaseComponents:
+                  (res['combineNonLeaseComponents'] ?? raw['combineNonLeaseComponents']) == true,
+              nonRecoverableGstRate:
+                  ((res['nonRecoverableGstRate'] ?? raw['nonRecoverableGstRate']) as num?)?.toDouble() ?? 0.0,
+              recoverableGstRate:
+                  ((res['recoverableGstRate'] ?? raw['recoverableGstRate']) as num?)?.toDouble() ?? 0.0,
+              tdsRate194I: ((res['tdsRate194I'] ?? raw['tdsRate194I']) as num?)?.toDouble() ?? 0.0,
+              extensionMonths: ((res['extensionMonths'] ?? raw['extensionMonths']) as num?)?.toInt() ?? 0,
+              extensionReasonablyCertain:
+                  (res['extensionReasonablyCertain'] ?? raw['extensionReasonablyCertain']) == true,
+              purchaseOptionPrice:
+                  ((res['purchaseOptionPrice'] ?? raw['purchaseOptionPrice']) as num?)?.toDouble() ?? 0.0,
+              purchaseOptionReasonablyCertain:
+                  (res['purchaseOptionReasonablyCertain'] ?? raw['purchaseOptionReasonablyCertain']) == true,
+              ownershipTransfers:
+                  (res['ownershipTransfers'] ?? raw['ownershipTransfers']) == true,
+              usefulLifeMonths:
+                  ((res['usefulLifeMonths'] ?? raw['underlyingAssetUsefulLifeMonths']) as num?)?.toInt(),
+              residualValueGuarantee:
+                  ((res['residualValueGuarantee'] ?? raw['residualValueGuarantee']) as num?)?.toDouble() ?? 0.0,
+              applyShortTermExemption:
+                  (res['applyShortTermExemption'] ?? raw['applyShortTermExemption']) == true,
+              applyLowValueExemption:
+                  (res['applyLowValueExemption'] ?? raw['applyLowValueExemption']) == true,
+              isExempt: res['isExempt'] == true,
+              exemptionType: res['exemptionType']?.toString() ?? 'NONE',
               status: status,
               modificationHistory: modHistory,
             ),
           );
+        } else {
+          final errTitle = res['title']?.toString() ?? 'Row ${i + 2}';
+          final errMsg = res['error']?.toString() ?? 'Calculation failed';
+          failedRows.add('$errTitle: $errMsg');
         }
       }
 
-      ref.read(leaseContractsProvider.notifier).addContracts(newContracts);
+      if (newContracts.isNotEmpty) {
+        ref.read(leaseContractsProvider.notifier).addContracts(newContracts);
+      }
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Imported ${newContracts.length} lease(s) successfully'),
-          backgroundColor: const Color(0xFF10B981),
-        ),
-      );
+      if (failedRows.isNotEmpty) {
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text(
+              'Import Completed with ${failedRows.length} Error(s)',
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+            ),
+            content: SizedBox(
+              width: 520,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Successfully imported ${newContracts.length} lease(s). The following row(s) could not be computed:',
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                    const SizedBox(height: 10),
+                    ...failedRows.map(
+                      (msg) => Padding(
+                        padding: const EdgeInsets.only(bottom: 4),
+                        child: Text(
+                          '• $msg',
+                          style: const TextStyle(fontSize: 12, color: Color(0xFFB91C1C)),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              ElevatedButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('OK'),
+              ),
+            ],
+          ),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Imported ${newContracts.length} lease(s) successfully'),
+            backgroundColor: const Color(0xFF10B981),
+          ),
+        );
+      }
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1778,7 +1908,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                         keyboardType: TextInputType.number,
                         initialValue: '0',
                         onChanged: (v) => setStateDialog(
-                          () => penalty = double.tryParse(v) ?? 0,
+                          () => penalty = tryParseInr(v) ?? 0,
                         ),
                         decoration: const InputDecoration(
                           border: OutlineInputBorder(),
@@ -1897,6 +2027,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                           terminationDate: termDate,
                           terminationReason: reason,
                           terminationGainLoss: gainLoss,
+                          terminationPenalty: penalty,
                           terminationJournalEntries: [
                             {
                               'account': 'Lease Liability',
@@ -3581,15 +3712,38 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                           prepaidLeasePayments: c.prepaidLeasePayments,
                           leaseIncentives: c.leaseIncentives,
                           restorationCosts: c.restorationCosts,
+                          restorationDiscountRate: c.restorationDiscountRate,
                           securityDeposit: c.securityDeposit,
+                          securityDepositRate: c.securityDepositRate,
                           paymentFrequency: c.paymentFrequency,
                           paymentTiming: c.paymentTiming,
+                          paymentDayOfMonth: c.paymentDayOfMonth,
                           ibrType: c.ibrType,
+                          rentFreePeriods: c.rentFreePeriods,
+                          escalationRate: c.escalationRate,
+                          escalationFrequencyMonths: c.escalationFrequencyMonths,
+                          nonLeaseComponent: c.nonLeaseComponent,
+                          combineNonLeaseComponents: c.combineNonLeaseComponents,
+                          nonRecoverableGstRate: c.nonRecoverableGstRate,
+                          recoverableGstRate: c.recoverableGstRate,
+                          tdsRate194I: c.tdsRate194I,
+                          extensionMonths: c.extensionMonths,
+                          extensionReasonablyCertain: c.extensionReasonablyCertain,
+                          purchaseOptionPrice: c.purchaseOptionPrice,
+                          purchaseOptionReasonablyCertain:
+                              c.purchaseOptionReasonablyCertain,
+                          ownershipTransfers: c.ownershipTransfers,
+                          underlyingAssetUsefulLifeMonths: c.usefulLifeMonths,
+                          residualValueGuarantee: c.residualValueGuarantee,
+                          applyShortTermExemption: c.applyShortTermExemption,
+                          applyLowValueExemption: c.applyLowValueExemption,
                         ),
                         schedule: c.schedule,
                         initialLiability: c.initialLiability,
                         initialROU: c.initialROU,
                         status: c.status,
+                        isExempt: c.isExempt,
+                        exemptionType: c.exemptionType,
                         modificationHistory: c.modificationHistory
                             .map((m) => m.toJson())
                             .toList(),
@@ -3720,7 +3874,7 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
           ),
           const SizedBox(height: 8),
           const Text(
-            'Add your first lease in about 2 minutes, bulk import via CSV, or explore with sample data.',
+            'Add your first lease in about 2 minutes, download our Excel template for bulk import, or explore with sample data.',
             textAlign: TextAlign.center,
             style: TextStyle(color: Color(0xFF94A3B8)),
           ),
@@ -3736,9 +3890,14 @@ class _LeaseContractsPageState extends ConsumerState<LeaseContractsPage> {
                 label: const Text('Add Contract'),
               ),
               OutlinedButton.icon(
+                onPressed: _downloadBulkTemplate,
+                icon: const Icon(Icons.download_outlined, size: 18),
+                label: const Text('Excel Template'),
+              ),
+              OutlinedButton.icon(
                 onPressed: _uploadCSV,
                 icon: const Icon(Icons.upload_file, size: 18),
-                label: const Text('Import CSV'),
+                label: const Text('Import Excel / CSV'),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: const Color(0xFF4F46E5),
                   side: const BorderSide(color: Color(0xFF4F46E5)),

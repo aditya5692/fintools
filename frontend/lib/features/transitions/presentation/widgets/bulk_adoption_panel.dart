@@ -724,7 +724,7 @@ class _BulkAdoptionPanelState extends ConsumerState<BulkAdoptionPanel> {
   void _importRecognisedLeases() {
     if (_result == null) return;
     final rawLeases = (_result!['leases'] as List?) ?? const [];
-    final adoptionDate = DateTime.tryParse(_adoptionDateCtrl.text.trim());
+    final adoptionDate = parseFlexibleDate(_adoptionDateCtrl.text.trim());
 
     final recognised = rawLeases
         .where((e) => (e as Map<String, dynamic>)['status'] == 'RECOGNISED')

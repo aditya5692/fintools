@@ -1,12 +1,13 @@
 import 'dotenv/config';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import rateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
 
-import { authenticate, requireRole } from './auth';
+import { authenticate, requireRole, syncFirebaseCustomClaims } from './auth';
 import { getTenantScopedClient, prisma } from './tenant';
 import {
     PLAN_CATALOG,
@@ -87,7 +88,48 @@ import {
 } from './engine/advancedLeases';
 
 export function buildServer() {
-    const server = Fastify({ logger: true });
+    const instanceId =
+        process.env.INSTANCE_ID ||
+        process.env.RENDER_INSTANCE_ID ||
+        `${os.hostname()}-${process.pid}`;
+    let isShuttingDown = false;
+
+    // trustProxy: true ensures real client IP behind Nginx / Render / AWS ALB / Cloudflare
+    // 50 MiB bodyLimit prevents HTTP 413 on large 500–5,000 lease portfolio payloads
+    const server = Fastify({
+        logger: true,
+        trustProxy: true,
+        bodyLimit: 50 * 1024 * 1024,
+        keepAliveTimeout: 65000, // Slightly higher than AWS ALB / Nginx 60s idle timeout
+    });
+
+    // Attach replica & request tracing headers for load-balancer diagnostics
+    server.addHook('onSend', async (request, reply, payload) => {
+        reply.header('X-Instance-Id', instanceId);
+        reply.header('X-Request-Id', request.id);
+        return payload;
+    });
+
+    // Expose graceful shutdown flag so SIGTERM marks /api/ready as 503 before closing
+    (server as any).markShuttingDown = () => {
+        isShuttingDown = true;
+    };
+
+    // Preserve exact raw JSON bytes on Razorpay webhooks for strict HMAC verification
+    server.addContentTypeParser('application/json', { parseAs: 'buffer' }, (req, body, done) => {
+        const raw = body.toString('utf8');
+        (req as any).rawBody = raw;
+        if (!raw || !raw.trim()) {
+            done(null, {});
+            return;
+        }
+        try {
+            done(null, JSON.parse(raw));
+        } catch (err: any) {
+            err.statusCode = 400;
+            done(err, undefined);
+        }
+    });
 
     const corsOrigin = process.env.CORS_ORIGIN || '*';
     server.register(cors, { origin: corsOrigin === '*' ? '*' : corsOrigin.split(',') });
@@ -97,13 +139,119 @@ export function buildServer() {
         timeWindow: '1 minute',
     });
 
-    // ─── Health Check ────────────────────────────────────────────────────────
+    // Helper: load a tenant's persisted leases from PostgreSQL in Reporting/Export format
+    async function loadTenantLeasesForReporting(tenantId: string) {
+        const db = getTenantScopedClient(tenantId);
+        const dbLeases = await db.lease.findMany({
+            include: {
+                events: {
+                    orderBy: { recordedAt: 'asc' },
+                    include: { schedules: { where: { isActive: true }, orderBy: { periodNumber: 'asc' } } },
+                },
+            },
+            orderBy: { createdAt: 'desc' },
+        });
+        return dbLeases.map((l: any) => {
+            const latestEvent = l.events?.length ? l.events[l.events.length - 1] : null;
+            const sched = (latestEvent?.schedules ?? []).map((s: any) => ({
+                period: s.periodNumber,
+                date: s.periodEnd instanceof Date ? s.periodEnd.toISOString().split('T')[0] : String(s.periodEnd).slice(0, 10),
+                openingBalance: Number(s.openingLiability),
+                payment: Number(s.payment),
+                interest: Number(s.interestExpense),
+                principalReduction: Number(s.principalReduction),
+                closingBalance: Number(s.closingLiability),
+                openingRou: Number(s.openingRou),
+                depreciation: Number(s.depreciationExpense),
+                closingRou: Number(s.closingRou),
+                ...(s.exchangeDifference != null ? { exchangeDifference: Number(s.exchangeDifference) } : {}),
+                ...(s.isTerminationRow ? { isTerminationRow: true } : {}),
+                ...(s.isExemptExpense ? { isExemptExpense: true, straightLineExpense: s.straightLineExpense != null ? Number(s.straightLineExpense) : undefined } : {}),
+            }));
+            let modHist: any[] = [];
+            if (l.modificationHistoryJson) {
+                try { modHist = JSON.parse(l.modificationHistoryJson); } catch { modHist = []; }
+            }
+            return {
+                id: l.id,
+                title: l.title,
+                scope: l.scope,
+                status: l.status,
+                termMonths: l.termMonths,
+                monthlyPayment: Number(l.basePeriodicPayment),
+                discountRate: Number(l.initialDiscountRate),
+                initialLiability: Number(l.initialLiability),
+                initialROU: Number(l.initialRou),
+                commencementDate: l.commencementDate instanceof Date ? l.commencementDate.toISOString().split('T')[0] : String(l.commencementDate).slice(0, 10),
+                endDate: l.endDate instanceof Date ? l.endDate.toISOString().split('T')[0] : String(l.endDate).slice(0, 10),
+                paymentFrequency: l.paymentFrequency,
+                paymentTiming: l.paymentTiming,
+                paymentDayOfMonth: l.paymentDayOfMonth ?? undefined,
+                ibrType: l.ibrType,
+                vendor: l.vendor ?? undefined,
+                securityDeposit: l.securityDeposit != null ? Number(l.securityDeposit) : 0,
+                initialDirectCosts: l.initialDirectCosts != null ? Number(l.initialDirectCosts) : 0,
+                prepaidLeasePayments: l.prepaidLeasePayments != null ? Number(l.prepaidLeasePayments) : 0,
+                leaseIncentives: l.leaseIncentives != null ? Number(l.leaseIncentives) : 0,
+                restorationCosts: l.restorationCosts != null ? Number(l.restorationCosts) : 0,
+                isExempt: Boolean(l.isExempt),
+                exemptionType: l.exemptionType || 'NONE',
+                terminationDate: l.terminationDate instanceof Date ? l.terminationDate.toISOString().split('T')[0] : undefined,
+                terminationReason: l.terminationReason ?? undefined,
+                terminationGainLoss: l.terminationGainLoss != null ? Number(l.terminationGainLoss) : undefined,
+                modificationHistory: modHist,
+                schedule: sched,
+            };
+        });
+    }
+
+    // ─── Liveness & Load-Balancer Readiness Probes ───────────────────────────
     server.get('/api/health', async () => ({
         status: 'ok',
-        standards: ['Ind AS 116', 'IFRS 16', 'Ind AS 109', 'Ind AS 37', 'Ind AS 12', 'Ind AS 21', 'Ind AS 101'],
-        amendments: ['IFRS 16 / Ind AS 116 2024 Sale & Leaseback Variable Payments Amendment', 'Ind AS 12 / IAS 12 Single Transaction Deferred Tax'],
+        instanceId,
+        pid: process.pid,
+        uptimeSeconds: Math.round(process.uptime()),
+        memoryRssMb: Math.round((process.memoryUsage().rss / 1024 / 1024) * 10) / 10,
+        standards: ['Ind AS 116', 'IFRS 16', 'Ind AS 118', 'IFRS 18', 'Ind AS 109', 'Ind AS 37', 'Ind AS 12', 'Ind AS 21', 'Ind AS 101'],
+        amendments: ['IFRS 18 / Ind AS 118 Presentation & MPM Disclosures (FY 2026-27 Comparatives)', 'IFRS 16 / Ind AS 116 2024 Sale & Leaseback Variable Payments Amendment', 'Ind AS 12 / IAS 12 Single Transaction Deferred Tax'],
         timestamp: new Date().toISOString(),
     }));
+
+    server.get('/api/ready', async (_request, reply) => {
+        if (isShuttingDown) {
+            return reply.status(503).send({
+                status: 'draining',
+                instanceId,
+                message: 'Instance is shutting down gracefully — stop routing traffic here.',
+            });
+        }
+        let dbStatus: 'connected' | 'not_configured' | 'degraded' = 'not_configured';
+        if (process.env.DATABASE_URL) {
+            try {
+                await Promise.race([
+                    prisma.$queryRaw`SELECT 1`,
+                    new Promise((_, reject) => setTimeout(() => reject(new Error('DB ping timeout')), 2000)),
+                ]);
+                dbStatus = 'connected';
+            } catch {
+                dbStatus = 'degraded';
+                if (process.env.NODE_ENV === 'production') {
+                    return reply.status(503).send({
+                        status: 'not_ready',
+                        instanceId,
+                        database: dbStatus,
+                        timestamp: new Date().toISOString(),
+                    });
+                }
+            }
+        }
+        return reply.send({
+            status: 'ready',
+            instanceId,
+            database: dbStatus,
+            timestamp: new Date().toISOString(),
+        });
+    });
 
     // ─── 1. Single Lease Calculation (Ind AS 116.22–28 + 109 + 37) ───────────
     server.post('/api/leases/calculate', { preHandler: [authenticate] }, async (request, reply) => {
@@ -326,6 +474,17 @@ export function buildServer() {
             rentFreePeriods: parsed.rentFreePeriods,
             escalationRate: parsed.escalationRate,
             escalationFrequencyMonths: parsed.escalationFrequencyMonths,
+            escalationFixedAmount: parsed.escalationFixedAmount,
+            nonLeaseComponent: parsed.nonLeaseComponent,
+            combineNonLeaseComponents: parsed.combineNonLeaseComponents,
+            nonRecoverableGstRate: parsed.nonRecoverableGstRate,
+            purchaseOptionPrice: parsed.purchaseOptionPrice,
+            purchaseOptionReasonablyCertain: parsed.purchaseOptionReasonablyCertain,
+            residualValueGuarantee: parsed.residualValueGuarantee,
+            terminationPenalty: parsed.terminationPenalty,
+            terminationOptionReasonablyCertain: parsed.terminationOptionReasonablyCertain,
+            extensionMonths: parsed.extensionMonths,
+            extensionReasonablyCertain: parsed.extensionReasonablyCertain,
         });
         const cashFlows = cfDetail.flows;
         const effectivePrepaid = prepaidLeasePayments > 0 ? prepaidLeasePayments : cfDetail.advanceAdjustedAmount;
@@ -349,7 +508,16 @@ export function buildServer() {
             restorationDiscountRate: parsed.restorationDiscountRate,
             securityDepositNominal: securityDeposit,
             securityDepositMarketRate: securityDepositRate,
+            applyShortTermExemption: parsed.applyShortTermExemption,
+            applyLowValueExemption: parsed.applyLowValueExemption,
+            hasPurchaseOption: parsed.purchaseOptionPrice > 0 || parsed.purchaseOptionReasonablyCertain,
+            underlyingAssetNewValueUsd: parsed.underlyingAssetNewValue,
         });
+
+        const usefulLifePeriods =
+            (parsed.ownershipTransfers || parsed.purchaseOptionReasonablyCertain) && parsed.underlyingAssetUsefulLifeMonths
+                ? computeTotalPeriods(parsed.underlyingAssetUsefulLifeMonths, periodsPerYear)
+                : undefined;
 
         if (!schedule.length) {
             initialLiabilityVal = initComputed.initialLiability.toNumber();
@@ -359,7 +527,9 @@ export function buildServer() {
                 periodsPerYear, commencementDate, paymentTiming, ibrType,
                 {
                     paymentDayOfMonth,
+                    usefulLifePeriods,
                     commencementPaymentExcludedFromLiability: paymentTiming === 'BEGINNING',
+                    isExempt: initComputed.isExempt,
                     periodStartDates: cfDetail.periodStartDates,
                 }
             ).map(serializeScheduleRow);
@@ -367,7 +537,7 @@ export function buildServer() {
 
         const excelBuffer = await generateLeaseExcel({
             title,
-            termMonths,
+            termMonths: cfDetail.effectiveTermMonths,
             monthlyPayment,
             discountRate,
             initialLiability: initialLiabilityVal,
@@ -385,6 +555,8 @@ export function buildServer() {
             prepaidLeasePayments: effectivePrepaid,
             commencementDatePayment: initComputed.commencementDatePayment.toNumber(),
             status: body.status,
+            isExempt: body.isExempt ?? initComputed.isExempt,
+            exemptionType: body.exemptionType || initComputed.exemptionType,
             terminationDate: body.terminationDate,
             terminationReason: body.terminationReason,
             terminationGainLoss: body.terminationGainLoss,
@@ -462,6 +634,10 @@ export function buildServer() {
                     securityDeposit, securityDepositRate,
                     periodsPerYear, paymentTiming, paymentDayOfMonth, ibrType,
                     extensionMonths, extensionReasonablyCertain,
+                    purchaseOptionPrice, purchaseOptionReasonablyCertain,
+                    ownershipTransfers, underlyingAssetUsefulLifeMonths,
+                    residualValueGuarantee, terminationPenalty, terminationOptionReasonablyCertain,
+                    applyShortTermExemption, applyLowValueExemption, underlyingAssetNewValue,
                 } = parsed;
 
                 const cfDetail = buildLeaseCashFlowsDetailed({
@@ -477,6 +653,15 @@ export function buildServer() {
                     rentFreePeriods: parsed.rentFreePeriods,
                     escalationRate: parsed.escalationRate,
                     escalationFrequencyMonths: parsed.escalationFrequencyMonths,
+                    escalationFixedAmount: parsed.escalationFixedAmount,
+                    nonLeaseComponent: parsed.nonLeaseComponent,
+                    combineNonLeaseComponents: parsed.combineNonLeaseComponents,
+                    nonRecoverableGstRate: parsed.nonRecoverableGstRate,
+                    purchaseOptionPrice,
+                    purchaseOptionReasonablyCertain,
+                    residualValueGuarantee,
+                    terminationPenalty,
+                    terminationOptionReasonablyCertain,
                     extensionMonths,
                     extensionReasonablyCertain,
                 });
@@ -500,15 +685,23 @@ export function buildServer() {
                     restorationDiscountRate,
                     securityDepositNominal: securityDeposit,
                     securityDepositMarketRate: securityDepositRate,
-                    applyShortTermExemption: parsed.applyShortTermExemption,
-                    applyLowValueExemption: parsed.applyLowValueExemption,
+                    applyShortTermExemption,
+                    applyLowValueExemption,
+                    hasPurchaseOption: purchaseOptionPrice > 0 || purchaseOptionReasonablyCertain,
+                    underlyingAssetNewValueUsd: underlyingAssetNewValue,
                 });
+
+                const usefulLifePeriods =
+                    (ownershipTransfers || purchaseOptionReasonablyCertain) && underlyingAssetUsefulLifeMonths
+                        ? computeTotalPeriods(underlyingAssetUsefulLifeMonths, periodsPerYear)
+                        : undefined;
 
                 const rawSchedule = generateAmortizationSchedule(
                     init.initialLiability, init.initialRou, cashFlows, discountRate,
                     periodsPerYear, commencementDate, paymentTiming, ibrType,
                     {
                         paymentDayOfMonth,
+                        usefulLifePeriods,
                         commencementPaymentExcludedFromLiability: paymentTiming === 'BEGINNING',
                         isExempt: init.isExempt,
                         periodStartDates: cfDetail.periodStartDates,
@@ -565,26 +758,65 @@ export function buildServer() {
                     title,
                     contractReference: lease.contractReference || lease.leaseId || '',
                     vendor: lease.vendor || '',
+                    ...(lease.lessee ? { lessee: lease.lessee } : {}),
                     scope: parsed.scope,
+                    currency: parsed.currency,
                     commencementDate,
+                    ...(parsed.possessionDate ? { possessionDate: parsed.possessionDate } : {}),
                     ...(parsed.endDate ? { endDate: parsed.endDate } : {}),
                     paymentFrequency: parsed.paymentFrequency,
                     paymentTiming,
+                    ...(paymentDayOfMonth != null ? { paymentDayOfMonth } : {}),
                     ibrType,
+                    rentScheduleMode: lease.rentScheduleMode || (parsed.rentSlabs && parsed.rentSlabs.length > 0 ? 'CUSTOM_SLABS' : (parsed.escalationRate > 0 ? 'PERCENT_ESCALATION' : 'FIXED')),
                     termMonths: effectiveTermMonths,
                     monthlyPayment,
                     discountRate,
+                    escalationRate: parsed.escalationRate,
+                    escalationFrequencyMonths: parsed.escalationFrequencyMonths,
+                    rentFreePeriods: parsed.rentFreePeriods,
                     securityDeposit,
+                    securityDepositRate,
+                    prepaidLeasePayments: effectivePrepaid,
                     initialDirectCosts,
                     leaseIncentives,
                     restorationCosts,
+                    restorationDiscountRate,
                     advanceAdjustedPeriods: parsed.advanceAdjustedPeriods,
+                    nonLeaseComponent: parsed.nonLeaseComponent,
+                    combineNonLeaseComponents: parsed.combineNonLeaseComponents,
+                    nonRecoverableGstRate: parsed.nonRecoverableGstRate,
+                    recoverableGstRate: Number(lease.recoverableGstRate) || 0,
+                    tdsRate194I: Number(lease.tdsRate194I) || 0,
+                    extensionMonths,
+                    extensionReasonablyCertain,
+                    purchaseOptionPrice,
+                    purchaseOptionReasonablyCertain,
+                    ownershipTransfers,
+                    ...(underlyingAssetUsefulLifeMonths != null ? { usefulLifeMonths: underlyingAssetUsefulLifeMonths } : {}),
+                    residualValueGuarantee,
+                    applyShortTermExemption,
+                    applyLowValueExemption,
                     ...(parsed.rentSlabs && parsed.rentSlabs.length > 0 ? { rentSlabs: parsed.rentSlabs } : {}),
                     isExempt: init.isExempt,
                     exemptionType: init.exemptionType,
                     initialLiability: init.initialLiability.toNumber(),
                     initialROU: init.initialRou.toNumber(),
                     schedule,
+                    securityDepositSchedule: init.securityDepositSchedule.map(r => ({
+                        period: r.period,
+                        date: r.date,
+                        openingAsset: r.openingAsset.toNumber(),
+                        interestIncome: r.interestIncome.toNumber(),
+                        closingAsset: r.closingAsset.toNumber(),
+                    })),
+                    restorationSchedule: init.restorationSchedule.map(r => ({
+                        period: r.period,
+                        date: r.date,
+                        openingProvision: r.openingProvision.toNumber(),
+                        financeCost: r.financeCost.toNumber(),
+                        closingProvision: r.closingProvision.toNumber(),
+                    })),
                     ...(modificationHistory ? { modificationHistory } : {}),
                 };
             } catch (e: any) {
@@ -679,7 +911,10 @@ export function buildServer() {
         }
 
         try {
-            const { reportingDate, periodStartDate, taxRate, companyName, cinNumber, leases } = parsedZod.data.body;
+            const { reportingDate, periodStartDate, taxRate, companyName, cinNumber, source, leases: payloadLeases } = parsedZod.data.body;
+            const leases = (source === 'database' || (!payloadLeases.length && source !== 'payload'))
+                ? await loadTenantLeasesForReporting(request.user!.tenantId)
+                : payloadLeases;
             const buffer = await generatePortfolioExcel({ reportingDate, periodStartDate, taxRate, companyName, cinNumber, leases });
             const outBuf = Buffer.from(buffer);
             reply.header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -702,7 +937,10 @@ export function buildServer() {
             const reportingDate = parsedZod.data.body.reportingDate || new Date().toISOString().split('T')[0];
             const periodStartDate = parsedZod.data.body.periodStartDate;
             const globalTaxRate = parsedZod.data.body.taxRate;
-            const leases = parsedZod.data.body.leases;
+            const source = parsedZod.data.body.source;
+            const leases = source === 'database'
+                ? await loadTenantLeasesForReporting(request.user!.tenantId)
+                : parsedZod.data.body.leases;
 
             const mappedLeases = leases.map((l: any) => ({
                 ...l,
@@ -1072,44 +1310,115 @@ export function buildServer() {
     // ─── 12. Prisma Persistent Lease Register + ICFR Controls ────────────────
     server.get('/api/leases', { preHandler: [authenticate] }, async (request, reply) => {
         try {
+            const query = (request.query ?? {}) as { page?: string; limit?: string; includeSchedules?: string; status?: string; scope?: string };
+            const includeSchedules = query.includeSchedules !== 'false';
+            const page = query.page ? Math.max(1, parseInt(query.page, 10) || 1) : undefined;
+            const limit = query.limit ? Math.min(500, Math.max(1, parseInt(query.limit, 10) || 50)) : undefined;
+            const where: Record<string, any> = {};
+            if (query.status) where.status = query.status;
+            if (query.scope) where.scope = query.scope;
+
             const db = getTenantScopedClient(request.user!.tenantId);
-            const leases = await db.lease.findMany({
+            const [leases, total] = await Promise.all([
+                db.lease.findMany({
+                    where,
+                    ...(page && limit ? { skip: (page - 1) * limit, take: limit } : {}),
+                    include: includeSchedules
+                        ? {
+                            events: {
+                                orderBy: { recordedAt: 'asc' },
+                                include: { schedules: { where: { isActive: true }, orderBy: { periodNumber: 'asc' } } },
+                            },
+                        }
+                        : undefined,
+                    orderBy: { createdAt: 'desc' },
+                }),
+                db.lease.count({ where }),
+            ]);
+            return reply.send({ status: 'success', data: leases, total, ...(page && limit ? { page, limit } : {}) });
+        } catch (e: any) {
+            return reply.status(503).send({ status: 'error', message: 'Database unavailable', detail: e.message });
+        }
+    });
+
+    // Lazy-load active amortization schedule for a single lease (enterprise scalability)
+    server.get('/api/leases/:id/schedule', { preHandler: [authenticate] }, async (request, reply) => {
+        try {
+            const { id } = request.params as { id: string };
+            const db = getTenantScopedClient(request.user!.tenantId);
+            const lease = await db.lease.findFirst({
+                where: { id },
                 include: {
                     events: {
                         orderBy: { recordedAt: 'asc' },
                         include: { schedules: { where: { isActive: true }, orderBy: { periodNumber: 'asc' } } },
                     },
                 },
-                orderBy: { createdAt: 'desc' },
             });
-            return reply.send({ status: 'success', data: leases });
+            if (!lease) {
+                return reply.status(404).send({ status: 'error', message: 'Lease not found' });
+            }
+            const latestEvent = lease.events.length ? lease.events[lease.events.length - 1] : null;
+            const schedule = (latestEvent?.schedules ?? []).map((s: any) => ({
+                period: s.periodNumber,
+                date: s.periodEnd.toISOString().split('T')[0],
+                openingBalance: Number(s.openingLiability),
+                payment: Number(s.payment),
+                interest: Number(s.interestExpense),
+                principalReduction: Number(s.principalReduction),
+                closingBalance: Number(s.closingLiability),
+                openingRou: Number(s.openingRou),
+                depreciation: Number(s.depreciationExpense),
+                closingRou: Number(s.closingRou),
+                ...(s.exchangeDifference != null ? { exchangeDifference: Number(s.exchangeDifference) } : {}),
+                ...(s.isTerminationRow ? { isTerminationRow: true } : {}),
+                ...(s.isExemptExpense ? { isExemptExpense: true, straightLineExpense: s.straightLineExpense != null ? Number(s.straightLineExpense) : undefined } : {}),
+            }));
+            return reply.send({ status: 'success', leaseId: id, schedule });
         } catch (e: any) {
             return reply.status(503).send({ status: 'error', message: 'Database unavailable', detail: e.message });
         }
     });
 
-    server.post('/api/leases', { preHandler: [authenticate] }, async (request, reply) => {
-        const parsedZod = calculateSchema.safeParse({ body: request.body });
-        if (!parsedZod.success) {
-            return reply.status(400).send({ status: 'error', message: 'Invalid lease payload', issues: parsedZod.error.issues });
-        }
+    // Helper: prepare a Prisma Lease create payload (preserves transitioned/migrated schedules when provided)
+    function buildLeaseCreatePayload(tenantId: string, userUid: string, rawBody: Record<string, any>, validatedBody: Record<string, any>) {
+        const parsed = parseLeaseInput(validatedBody);
+        const commDate = parseIsoDateUTC(parsed.commencementDate);
+        const preserveProvided = Boolean(
+            (rawBody.transitionApproach || rawBody.preserveProvidedSchedule === true) &&
+            Array.isArray(rawBody.schedule) &&
+            rawBody.schedule.length > 0 &&
+            rawBody.initialLiability != null &&
+            rawBody.initialROU != null
+        );
 
-        try {
-            const db = getTenantScopedClient(request.user!.tenantId);
-            const parsed = parseLeaseInput(parsedZod.data.body);
-            const commDate = parseIsoDateUTC(parsed.commencementDate);
+        let effectiveTermMonths = parsed.termMonths;
+        let initialLiabilityNum = Number(rawBody.initialLiability) || 0;
+        let initialRouNum = Number(rawBody.initialROU) || 0;
+        let isExemptVal = Boolean(rawBody.isExempt);
+        let exemptionTypeVal = String(rawBody.exemptionType || 'NONE');
+        let scheduleRowsToPersist: Array<Record<string, any>> = [];
+        const monthsPerPeriod = Math.max(1, Math.round(12 / parsed.periodsPerYear));
 
-            // ICFR Control: Check Period Close Lock before permitting new lease in locked period
-            const activeLock = await db.periodCloseLock.findFirst({
-                orderBy: { lockedUntil: 'desc' },
-            });
-            if (activeLock && commDate <= activeLock.lockedUntil) {
-                return reply.status(423).send({
-                    status: 'error',
-                    message: `Period locked until ${activeLock.lockedUntil.toISOString().split('T')[0]}. Cannot create lease commencing in a closed period.`,
-                });
-            }
-
+        if (preserveProvided) {
+            scheduleRowsToPersist = rawBody.schedule.map((r: any, idx: number) => ({
+                periodNumber: Number(r.period ?? idx + 1),
+                periodStart: addMonthsSafe(commDate, monthsPerPeriod * idx),
+                periodEnd: r.date ? parseIsoDateUTC(String(r.date)) : addMonthsSafe(commDate, monthsPerPeriod * (idx + 1)),
+                openingLiability: Number(r.openingBalance ?? r.openingLiability ?? 0),
+                payment: Number(r.payment ?? 0),
+                interestExpense: Number(r.interest ?? r.interestExpense ?? 0),
+                principalReduction: Number(r.principalReduction ?? Math.max(0, Number(r.payment ?? 0) - Number(r.interest ?? 0))),
+                closingLiability: Number(r.closingBalance ?? r.closingLiability ?? 0),
+                openingRou: Number(r.openingRou ?? 0),
+                depreciationExpense: Number(r.depreciation ?? r.depreciationExpense ?? 0),
+                closingRou: Number(r.closingRou ?? 0),
+                exchangeDifference: r.exchangeDifference != null ? Number(r.exchangeDifference) : null,
+                isTerminationRow: Boolean(r.isTerminationRow),
+                isExemptExpense: Boolean(r.isExemptExpense),
+                straightLineExpense: r.straightLineExpense != null ? Number(r.straightLineExpense) : null,
+            }));
+        } else {
             const cfDetail = buildLeaseCashFlowsDetailed({
                 termMonths: parsed.termMonths,
                 basePayment: parsed.monthlyPayment,
@@ -1136,7 +1445,7 @@ export function buildServer() {
                 extensionReasonablyCertain: parsed.extensionReasonablyCertain,
             });
             const cashFlows = cfDetail.flows;
-            const effectiveTermMonths = cfDetail.effectiveTermMonths;
+            effectiveTermMonths = cfDetail.effectiveTermMonths;
             const effectivePrepaid = parsed.prepaidLeasePayments > 0 ? parsed.prepaidLeasePayments : cfDetail.advanceAdjustedAmount;
 
             const initial = calculateInitialMeasurement({
@@ -1157,10 +1466,9 @@ export function buildServer() {
                 securityDepositMarketRate: parsed.securityDepositRate,
                 applyShortTermExemption: parsed.applyShortTermExemption,
                 applyLowValueExemption: parsed.applyLowValueExemption,
+                hasPurchaseOption: parsed.purchaseOptionPrice > 0 || parsed.purchaseOptionReasonablyCertain,
                 underlyingAssetNewValueUsd: parsed.underlyingAssetNewValue,
             });
-
-            const monthsPerPeriod = Math.max(1, Math.round(12 / parsed.periodsPerYear));
             const usefulLifePeriods = (parsed.ownershipTransfers || parsed.purchaseOptionReasonablyCertain) && parsed.underlyingAssetUsefulLifeMonths
                 ? Math.max(1, Math.round(parsed.underlyingAssetUsefulLifeMonths / monthsPerPeriod))
                 : undefined;
@@ -1176,258 +1484,460 @@ export function buildServer() {
                     periodStartDates: cfDetail.periodStartDates,
                 }
             );
+            initialLiabilityNum = initial.initialLiability.toNumber();
+            initialRouNum = initial.initialRou.toNumber();
+            isExemptVal = initial.isExempt;
+            exemptionTypeVal = initial.exemptionType;
+            scheduleRowsToPersist = rawSchedule.map((r, idx) => ({
+                periodNumber: r.period,
+                periodStart: cfDetail.periodStartDates?.[idx]
+                    ? parseIsoDateUTC(cfDetail.periodStartDates[idx])
+                    : addMonthsSafe(commDate, monthsPerPeriod * idx),
+                periodEnd: parseIsoDateUTC(r.date),
+                openingLiability: r.openingLiability.toNumber(),
+                payment: r.payment.toNumber(),
+                interestExpense: r.interestExpense.toNumber(),
+                principalReduction: r.principalReduction.toNumber(),
+                closingLiability: r.closingLiability.toNumber(),
+                openingRou: r.openingRou.toNumber(),
+                depreciationExpense: r.depreciationExpense.toNumber(),
+                closingRou: r.closingRou.toNumber(),
+                isTerminationRow: false,
+                isExemptExpense: Boolean(r.isExemptExpense),
+                straightLineExpense: r.straightLineExpense != null ? r.straightLineExpense.toNumber() : null,
+            }));
+        }
 
-            const endDate = parsed.endDate
-                ? parseIsoDateUTC(parsed.endDate)
-                : addMonthsSafe(commDate, effectiveTermMonths);
-            const rawBody = (request.body ?? {}) as Record<string, any>;
-            const created = await db.lease.create({
-                data: {
-                    tenantId: request.user!.tenantId,
-                    title: parsed.title,
-                    contractReference: parsedZod.data.body.contractReference || `REF-${Date.now()}`,
-                    vendor: parsedZod.data.body.vendor || parsedZod.data.body.lessor,
-                    lessee: parsedZod.data.body.lessee || null,
-                    lessor: parsedZod.data.body.lessor || parsedZod.data.body.vendor || null,
-                    currency: parsed.currency,
-                    functionalCurrency: parsed.functionalCurrency,
-                    spotFxRate: parsed.spotFxRate,
-                    status: parsedZod.data.body.status || 'ACTIVE',
-                    approvalStatus: parsedZod.data.body.status === 'DRAFT' ? 'DRAFT' : 'PENDING_REVIEW',
-                    initialDiscountRate: parsed.discountRate,
+        const endDate = parsed.endDate
+            ? parseIsoDateUTC(parsed.endDate)
+            : addMonthsSafe(commDate, effectiveTermMonths);
+        const transApproach = rawBody.transitionApproach ? String(rawBody.transitionApproach) : null;
+        const transDate = rawBody.transitionDate ? parseIsoDateUTC(String(rawBody.transitionDate)) : null;
+
+        return {
+            parsed,
+            commDate,
+            initialLiabilityNum,
+            initialRouNum,
+            data: {
+                tenantId,
+                title: parsed.title,
+                contractReference: validatedBody.contractReference || `REF-${Date.now()}`,
+                vendor: validatedBody.vendor || validatedBody.lessor,
+                lessee: validatedBody.lessee || null,
+                lessor: validatedBody.lessor || validatedBody.vendor || null,
+                currency: parsed.currency,
+                functionalCurrency: parsed.functionalCurrency,
+                spotFxRate: parsed.spotFxRate,
+                status: validatedBody.status || 'ACTIVE',
+                approvalStatus: validatedBody.status === 'DRAFT' ? 'DRAFT' : 'PENDING_REVIEW',
+                createdBy: userUid,
+                updatedBy: userUid,
+                initialDiscountRate: parsed.discountRate,
+                commencementDate: commDate,
+                possessionDate: parsed.possessionDate ? parseIsoDateUTC(parsed.possessionDate) : null,
+                endDate,
+                termMonths: effectiveTermMonths,
+                basePeriodicPayment: parsed.monthlyPayment,
+                scope: parsed.scope,
+                paymentFrequency: parsed.paymentFrequency,
+                paymentTiming: parsed.paymentTiming,
+                paymentDayOfMonth: parsed.paymentDayOfMonth,
+                ibrType: parsed.ibrType,
+                dayCountConvention: parsed.dayCountConvention,
+                securityDeposit: parsed.securityDeposit,
+                securityDepositRate: parsed.securityDepositRate,
+                prepaidLeasePayments: parsed.prepaidLeasePayments,
+                initialDirectCosts: parsed.initialDirectCosts,
+                leaseIncentives: parsed.leaseIncentives,
+                restorationCosts: parsed.restorationCosts,
+                restorationDiscountRate: parsed.restorationDiscountRate,
+                rentFreePeriods: parsed.rentFreePeriods,
+                escalationRate: parsed.escalationRate,
+                escalationFrequencyMonths: parsed.escalationFrequencyMonths,
+                nonLeaseComponent: parsed.nonLeaseComponent,
+                combineNonLeaseComponents: parsed.combineNonLeaseComponents,
+                nonRecoverableGstRate: parsed.nonRecoverableGstRate,
+                gstRate: validatedBody.recoverableGstRate ?? null,
+                tdsRate: validatedBody.tdsRate194I ?? null,
+                extensionMonths: parsed.extensionMonths,
+                extensionReasonablyCertain: parsed.extensionReasonablyCertain,
+                purchaseOptionPrice: parsed.purchaseOptionPrice,
+                purchaseOptionReasonablyCertain: parsed.purchaseOptionReasonablyCertain,
+                ownershipTransfers: parsed.ownershipTransfers,
+                usefulLifeMonths: parsed.underlyingAssetUsefulLifeMonths ?? null,
+                residualValueGuarantee: parsed.residualValueGuarantee,
+                advanceAdjustedPeriods: parsed.advanceAdjustedPeriods ?? 0,
+                proRataBrokenPeriods: parsed.proRataBrokenPeriods ?? true,
+                rentSlabsJson: parsed.rentSlabs && parsed.rentSlabs.length > 0 ? JSON.stringify(parsed.rentSlabs) : null,
+                modificationHistoryJson: Array.isArray(rawBody.modificationHistory) && rawBody.modificationHistory.length > 0
+                    ? JSON.stringify(rawBody.modificationHistory)
+                    : null,
+                assetDetailsJson: rawBody.assetDetails && typeof rawBody.assetDetails === 'object' && Object.keys(rawBody.assetDetails).length > 0
+                    ? JSON.stringify(rawBody.assetDetails)
+                    : null,
+                terminationDate: rawBody.terminationDate ? parseIsoDateUTC(String(rawBody.terminationDate)) : null,
+                terminationReason: rawBody.terminationReason ? String(rawBody.terminationReason) : null,
+                terminationGainLoss: rawBody.terminationGainLoss != null ? Number(rawBody.terminationGainLoss) : null,
+                terminationPenalty: rawBody.terminationPenalty != null ? Number(rawBody.terminationPenalty) : null,
+                isExempt: isExemptVal,
+                exemptionType: exemptionTypeVal,
+                initialLiability: initialLiabilityNum,
+                initialRou: initialRouNum,
+                transitionApproach: transApproach,
+                transitionDate: transDate,
+                ...(transApproach && transDate
+                    ? {
+                        transitions: {
+                            create: {
+                                approach: transApproach,
+                                transitionDate: transDate,
+                                computedLiability: initialLiabilityNum,
+                                computedRouAsset: initialRouNum,
+                                retainedEarningsAdjust: Number(rawBody.retainedEarningsAdjust ?? (initialRouNum - initialLiabilityNum)),
+                            },
+                        },
+                    }
+                    : {}),
+                events: {
+                    create: {
+                        eventType: transApproach ? 'TRANSITION_RECOGNITION' : 'INITIAL_RECOGNITION',
+                        effectiveDate: transDate ?? commDate,
+                        revisedDiscountRate: parsed.discountRate,
+                        newLiabilityBalance: initialLiabilityNum,
+                        schedules: {
+                            create: scheduleRowsToPersist as any,
+                        },
+                    },
+                },
+            },
+        };
+    }
+
+    server.post(
+        '/api/leases',
+        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN', 'PREPARER'])] },
+        async (request, reply) => {
+            const parsedZod = calculateSchema.safeParse({ body: request.body });
+            if (!parsedZod.success) {
+                return reply.status(400).send({ status: 'error', message: 'Invalid lease payload', issues: parsedZod.error.issues });
+            }
+
+            try {
+                const tenantId = request.user!.tenantId;
+                const db = getTenantScopedClient(tenantId);
+
+                // Enforce server-side plan lease quota
+                const [tenantRecord, existingLeaseCount, activeLock] = await Promise.all([
+                    prisma.tenant.findUnique({ where: { id: tenantId } }),
+                    db.lease.count(),
+                    db.periodCloseLock.findFirst({ orderBy: { lockedUntil: 'desc' } }),
+                ]);
+                const maxLeases = tenantRecord?.maxLeases ?? 25;
+                if (existingLeaseCount >= maxLeases) {
+                    return reply.status(403).send({
+                        status: 'error',
+                        message: `Plan limit reached (${maxLeases} leases). Upgrade your subscription to add more leases.`,
+                    });
+                }
+
+                const rawBody = (request.body ?? {}) as Record<string, any>;
+                const prepared = buildLeaseCreatePayload(tenantId, request.user!.uid, rawBody, parsedZod.data.body);
+
+                // ICFR Control: Check Period Close Lock before permitting new lease in locked period
+                if (activeLock && prepared.commDate <= activeLock.lockedUntil) {
+                    return reply.status(423).send({
+                        status: 'error',
+                        message: `Period locked until ${activeLock.lockedUntil.toISOString().split('T')[0]}. Cannot create lease commencing in a closed period.`,
+                    });
+                }
+
+                const created = await db.lease.create({ data: prepared.data as any });
+
+                await db.auditLog.create({
+                    data: {
+                        tenantId,
+                        userId: request.user!.uid,
+                        userEmail: request.user!.email,
+                        entityType: 'LEASE',
+                        entityId: created.id,
+                        action: 'CREATE',
+                        afterJson: JSON.stringify({
+                            title: prepared.parsed.title,
+                            initialLiability: prepared.initialLiabilityNum,
+                            initialRou: prepared.initialRouNum,
+                        }),
+                    },
+                });
+
+                return reply.status(201).send({ status: 'success', data: created });
+            } catch (e: any) {
+                return reply.status(503).send({ status: 'error', message: 'Could not persist lease', detail: e.message });
+            }
+        }
+    );
+
+    // Batched Enterprise Bulk Create (prevents N-request bursts against rate limiter)
+    server.post(
+        '/api/leases/bulk-create',
+        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN', 'PREPARER'])] },
+        async (request, reply) => {
+            const body = (request.body ?? {}) as { leases?: Array<Record<string, any>> };
+            const incoming = body.leases;
+            if (!Array.isArray(incoming) || incoming.length === 0) {
+                return reply.status(400).send({ status: 'error', message: 'No leases provided' });
+            }
+            if (incoming.length > MAX_BULK_LEASES) {
+                return reply.status(400).send({ status: 'error', message: `Batch limit exceeded. Max ${MAX_BULK_LEASES} leases per request.` });
+            }
+
+            try {
+                const tenantId = request.user!.tenantId;
+                const db = getTenantScopedClient(tenantId);
+                const [tenantRecord, existingLeaseCount, activeLock] = await Promise.all([
+                    prisma.tenant.findUnique({ where: { id: tenantId } }),
+                    db.lease.count(),
+                    db.periodCloseLock.findFirst({ orderBy: { lockedUntil: 'desc' } }),
+                ]);
+                const maxLeases = tenantRecord?.maxLeases ?? 25;
+                if (existingLeaseCount + incoming.length > maxLeases) {
+                    return reply.status(403).send({
+                        status: 'error',
+                        message: `Importing ${incoming.length} leases would exceed your plan limit (${maxLeases}).`,
+                    });
+                }
+
+                const createdIds: Array<{ clientIndex: number; id: string; title: string }> = [];
+                const errors: Array<{ clientIndex: number; title: string; error: string }> = [];
+
+                const CHUNK_SIZE = 25;
+                for (let start = 0; start < incoming.length; start += CHUNK_SIZE) {
+                    const chunk = incoming.slice(start, start + CHUNK_SIZE);
+                    for (let offset = 0; offset < chunk.length; offset++) {
+                        const idx = start + offset;
+                        const rawItem = chunk[offset] || {};
+                        const validated = calculateSchema.safeParse({ body: rawItem });
+                        if (!validated.success) {
+                            errors.push({
+                                clientIndex: idx,
+                                title: String(rawItem.title || `Lease ${idx + 1}`),
+                                error: validated.error.issues.map(i => i.message).join('; '),
+                            });
+                            continue;
+                        }
+                        try {
+                            const prepared = buildLeaseCreatePayload(tenantId, request.user!.uid, rawItem, validated.data.body);
+                            if (activeLock && prepared.commDate <= activeLock.lockedUntil && !rawItem.transitionApproach) {
+                                errors.push({
+                                    clientIndex: idx,
+                                    title: prepared.parsed.title,
+                                    error: `Period locked until ${activeLock.lockedUntil.toISOString().split('T')[0]}`,
+                                });
+                                continue;
+                            }
+                            const created = await db.lease.create({ data: prepared.data as any });
+                            createdIds.push({ clientIndex: idx, id: created.id, title: created.title });
+                        } catch (err: any) {
+                            errors.push({
+                                clientIndex: idx,
+                                title: String(rawItem.title || `Lease ${idx + 1}`),
+                                error: err.message,
+                            });
+                        }
+                    }
+                }
+
+                if (createdIds.length > 0) {
+                    await db.auditLog.create({
+                        data: {
+                            tenantId,
+                            userId: request.user!.uid,
+                            userEmail: request.user!.email,
+                            entityType: 'LEASE',
+                            entityId: `BULK-${Date.now()}`,
+                            action: 'CREATE',
+                            afterJson: JSON.stringify({ count: createdIds.length, failed: errors.length }),
+                        },
+                    });
+                }
+
+                return reply.status(201).send({
+                    status: 'success',
+                    createdCount: createdIds.length,
+                    failedCount: errors.length,
+                    created: createdIds,
+                    errors,
+                });
+            } catch (e: any) {
+                return reply.status(503).send({ status: 'error', message: 'Bulk persistence failed', detail: e.message });
+            }
+        }
+    );
+
+    // Update / Persist Edits, Modifications & Terminations on an Existing Lease
+    server.put(
+        '/api/leases/:id',
+        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN', 'PREPARER'])] },
+        async (request, reply) => {
+            try {
+                const { id } = request.params as { id: string };
+                const body = (request.body ?? {}) as Record<string, any>;
+                const db = getTenantScopedClient(request.user!.tenantId);
+                const existing = await db.lease.findFirst({ where: { id } });
+                if (!existing) {
+                    return reply.status(404).send({ status: 'error', message: 'Lease not found' });
+                }
+
+                // Enforce ICFR Period Close Lock even if effectiveDate is omitted
+                const activeLock = await db.periodCloseLock.findFirst({ orderBy: { lockedUntil: 'desc' } });
+                if (activeLock) {
+                    const checkDateStr = body.effectiveDate || body.terminationDate || body.commencementDate;
+                    const checkDate = checkDateStr ? parseIsoDateUTC(String(checkDateStr)) : existing.commencementDate;
+                    if (checkDate <= activeLock.lockedUntil) {
+                        return reply.status(423).send({
+                            status: 'error',
+                            message: `Period locked until ${activeLock.lockedUntil.toISOString().split('T')[0]}. Cannot modify or terminate inside a closed period.`,
+                        });
+                    }
+                }
+
+                const commDate = body.commencementDate ? parseIsoDateUTC(String(body.commencementDate)) : existing.commencementDate;
+                const endDate = body.endDate ? parseIsoDateUTC(String(body.endDate)) : existing.endDate;
+                // NOTE: approvalStatus / approvedBy / approvedAt are intentionally excluded here so Maker-Checker can ONLY run via POST /api/leases/:id/approve
+                const updateData: Record<string, any> = {
+                    updatedBy: request.user!.uid,
+                    ...(body.title != null ? { title: String(body.title) } : {}),
+                    ...(body.contractReference != null ? { contractReference: String(body.contractReference) } : {}),
+                    ...(body.vendor != null ? { vendor: String(body.vendor) } : {}),
+                    ...(body.lessee != null ? { lessee: String(body.lessee) } : {}),
+                    ...(body.lessor != null ? { lessor: String(body.lessor) } : {}),
+                    ...(body.scope != null ? { scope: String(body.scope) } : {}),
+                    ...(body.status != null ? { status: String(body.status) } : {}),
+                    ...(body.currency != null ? { currency: String(body.currency) } : {}),
+                    ...(body.initialDiscountRate != null ? { initialDiscountRate: Number(body.initialDiscountRate) } : {}),
                     commencementDate: commDate,
-                    possessionDate: parsed.possessionDate ? parseIsoDateUTC(parsed.possessionDate) : null,
                     endDate,
-                    termMonths: effectiveTermMonths,
-                    basePeriodicPayment: parsed.monthlyPayment,
-                    scope: parsed.scope,
-                    paymentFrequency: parsed.paymentFrequency,
-                    paymentTiming: parsed.paymentTiming,
-                    paymentDayOfMonth: parsed.paymentDayOfMonth,
-                    ibrType: parsed.ibrType,
-                    dayCountConvention: parsed.dayCountConvention,
-                    securityDeposit: parsed.securityDeposit,
-                    securityDepositRate: parsed.securityDepositRate,
-                    prepaidLeasePayments: parsed.prepaidLeasePayments,
-                    initialDirectCosts: parsed.initialDirectCosts,
-                    leaseIncentives: parsed.leaseIncentives,
-                    restorationCosts: parsed.restorationCosts,
-                    restorationDiscountRate: parsed.restorationDiscountRate,
-                    rentFreePeriods: parsed.rentFreePeriods,
-                    escalationRate: parsed.escalationRate,
-                    escalationFrequencyMonths: parsed.escalationFrequencyMonths,
-                    nonLeaseComponent: parsed.nonLeaseComponent,
-                    combineNonLeaseComponents: parsed.combineNonLeaseComponents,
-                    nonRecoverableGstRate: parsed.nonRecoverableGstRate,
-                    gstRate: parsedZod.data.body.recoverableGstRate ?? null,
-                    tdsRate: parsedZod.data.body.tdsRate194I ?? null,
-                    extensionMonths: parsed.extensionMonths,
-                    extensionReasonablyCertain: parsed.extensionReasonablyCertain,
-                    purchaseOptionPrice: parsed.purchaseOptionPrice,
-                    purchaseOptionReasonablyCertain: parsed.purchaseOptionReasonablyCertain,
-                    ownershipTransfers: parsed.ownershipTransfers,
-                    usefulLifeMonths: parsed.underlyingAssetUsefulLifeMonths ?? null,
-                    residualValueGuarantee: parsed.residualValueGuarantee,
-                    advanceAdjustedPeriods: parsed.advanceAdjustedPeriods ?? 0,
-                    proRataBrokenPeriods: parsed.proRataBrokenPeriods ?? true,
-                    rentSlabsJson: parsed.rentSlabs && parsed.rentSlabs.length > 0 ? JSON.stringify(parsed.rentSlabs) : null,
-                    modificationHistoryJson: Array.isArray(rawBody.modificationHistory) && rawBody.modificationHistory.length > 0
-                        ? JSON.stringify(rawBody.modificationHistory)
-                        : null,
-                    isExempt: initial.isExempt,
-                    exemptionType: initial.exemptionType,
-                    initialLiability: initial.initialLiability.toNumber(),
-                    initialRou: initial.initialRou.toNumber(),
-                    events: {
-                        create: {
-                            eventType: 'INITIAL_RECOGNITION',
-                            effectiveDate: commDate,
-                            revisedDiscountRate: parsed.discountRate,
-                            newLiabilityBalance: initial.initialLiability.toNumber(),
+                    ...(body.possessionDate !== undefined
+                        ? { possessionDate: body.possessionDate ? parseIsoDateUTC(String(body.possessionDate)) : null }
+                        : {}),
+                    ...(body.leaseTermMonths != null ? { termMonths: Number(body.leaseTermMonths) } : {}),
+                    ...(body.monthlyPayment != null ? { basePeriodicPayment: Number(body.monthlyPayment) } : {}),
+                    ...(body.paymentFrequency != null ? { paymentFrequency: String(body.paymentFrequency) } : {}),
+                    ...(body.paymentTiming != null ? { paymentTiming: String(body.paymentTiming) } : {}),
+                    ...(body.paymentDayOfMonth !== undefined ? { paymentDayOfMonth: body.paymentDayOfMonth != null ? Number(body.paymentDayOfMonth) : null } : {}),
+                    ...(body.ibrType != null ? { ibrType: String(body.ibrType) } : {}),
+                    ...(body.securityDeposit != null ? { securityDeposit: Number(body.securityDeposit) } : {}),
+                    ...(body.securityDepositRate != null ? { securityDepositRate: Number(body.securityDepositRate) } : {}),
+                    ...(body.prepaidLeasePayments != null ? { prepaidLeasePayments: Number(body.prepaidLeasePayments) } : {}),
+                    ...(body.initialDirectCosts != null ? { initialDirectCosts: Number(body.initialDirectCosts) } : {}),
+                    ...(body.leaseIncentives != null ? { leaseIncentives: Number(body.leaseIncentives) } : {}),
+                    ...(body.restorationCosts != null ? { restorationCosts: Number(body.restorationCosts) } : {}),
+                    ...(body.restorationDiscountRate != null ? { restorationDiscountRate: Number(body.restorationDiscountRate) } : {}),
+                    ...(body.rentFreePeriods != null ? { rentFreePeriods: Number(body.rentFreePeriods) } : {}),
+                    ...(body.escalationRate != null ? { escalationRate: Number(body.escalationRate) } : {}),
+                    ...(body.escalationFrequencyMonths != null ? { escalationFrequencyMonths: Number(body.escalationFrequencyMonths) } : {}),
+                    ...(body.nonLeaseComponent != null ? { nonLeaseComponent: Number(body.nonLeaseComponent) } : {}),
+                    ...(body.combineNonLeaseComponents != null ? { combineNonLeaseComponents: Boolean(body.combineNonLeaseComponents) } : {}),
+                    ...(body.nonRecoverableGstRate != null ? { nonRecoverableGstRate: Number(body.nonRecoverableGstRate) } : {}),
+                    ...(body.recoverableGstRate != null ? { gstRate: Number(body.recoverableGstRate) } : {}),
+                    ...(body.tdsRate194I != null ? { tdsRate: Number(body.tdsRate194I) } : {}),
+                    ...(body.extensionMonths != null ? { extensionMonths: Number(body.extensionMonths) } : {}),
+                    ...(body.extensionReasonablyCertain != null ? { extensionReasonablyCertain: Boolean(body.extensionReasonablyCertain) } : {}),
+                    ...(body.purchaseOptionPrice != null ? { purchaseOptionPrice: Number(body.purchaseOptionPrice) } : {}),
+                    ...(body.purchaseOptionReasonablyCertain != null ? { purchaseOptionReasonablyCertain: Boolean(body.purchaseOptionReasonablyCertain) } : {}),
+                    ...(body.ownershipTransfers != null ? { ownershipTransfers: Boolean(body.ownershipTransfers) } : {}),
+                    ...(body.underlyingAssetUsefulLifeMonths !== undefined
+                        ? { usefulLifeMonths: body.underlyingAssetUsefulLifeMonths != null ? Number(body.underlyingAssetUsefulLifeMonths) : null }
+                        : {}),
+                    ...(body.residualValueGuarantee != null ? { residualValueGuarantee: Number(body.residualValueGuarantee) } : {}),
+                    ...(body.advanceAdjustedPeriods != null ? { advanceAdjustedPeriods: Number(body.advanceAdjustedPeriods) } : {}),
+                    ...(body.proRataBrokenPeriods != null ? { proRataBrokenPeriods: Boolean(body.proRataBrokenPeriods) } : {}),
+                    ...(Array.isArray(body.rentSlabs) ? { rentSlabsJson: body.rentSlabs.length > 0 ? JSON.stringify(body.rentSlabs) : null } : {}),
+                    ...(Array.isArray(body.modificationHistory) ? { modificationHistoryJson: body.modificationHistory.length > 0 ? JSON.stringify(body.modificationHistory) : null } : {}),
+                    ...(body.assetDetails && typeof body.assetDetails === 'object' ? { assetDetailsJson: JSON.stringify(body.assetDetails) } : {}),
+                    ...(body.terminationDate !== undefined ? { terminationDate: body.terminationDate ? parseIsoDateUTC(String(body.terminationDate)) : null } : {}),
+                    ...(body.terminationReason !== undefined ? { terminationReason: body.terminationReason ? String(body.terminationReason) : null } : {}),
+                    ...(body.terminationGainLoss !== undefined ? { terminationGainLoss: body.terminationGainLoss != null ? Number(body.terminationGainLoss) : null } : {}),
+                    ...(body.terminationPenalty !== undefined ? { terminationPenalty: body.terminationPenalty != null ? Number(body.terminationPenalty) : null } : {}),
+                    ...(body.isExempt != null ? { isExempt: Boolean(body.isExempt) } : {}),
+                    ...(body.exemptionType != null ? { exemptionType: String(body.exemptionType) } : {}),
+                    ...(body.initialLiability != null ? { initialLiability: Number(body.initialLiability) } : {}),
+                    ...(body.initialROU != null ? { initialRou: Number(body.initialROU) } : {}),
+                };
+
+                // Re-require Maker-Checker review when an approved lease is materially modified
+                if (existing.approvalStatus === 'APPROVED' && (body.status === 'MODIFIED' || body.status === 'TERMINATED')) {
+                    updateData.approvalStatus = 'PENDING_REVIEW';
+                }
+
+                const updated = await db.lease.update({
+                    where: { id },
+                    data: updateData,
+                });
+
+                if (Array.isArray(body.schedule) && body.schedule.length > 0) {
+                    await prisma.amortizationSchedule.updateMany({
+                        where: { event: { leaseId: id }, isActive: true },
+                        data: { isActive: false },
+                    });
+                    const eventType = body.status === 'TERMINATED'
+                        ? 'TERMINATION'
+                        : body.status === 'MODIFIED'
+                            ? 'MODIFICATION'
+                            : 'INITIAL_RECOGNITION';
+                    const freq = String(body.paymentFrequency || existing.paymentFrequency || 'MONTHLY');
+                    const mpp = Math.max(1, Math.round(12 / (FREQ_MAP[freq] || 12)));
+                    await prisma.leaseEvent.create({
+                        data: {
+                            leaseId: id,
+                            eventType,
+                            effectiveDate: body.effectiveDate ? parseIsoDateUTC(String(body.effectiveDate)) : new Date(),
+                            revisedDiscountRate: Number(body.initialDiscountRate ?? existing.initialDiscountRate),
+                            newLiabilityBalance: Number(body.initialLiability ?? existing.initialLiability),
                             schedules: {
-                                create: rawSchedule.map((r, idx) => ({
-                                    periodNumber: r.period,
-                                    periodStart: cfDetail.periodStartDates?.[idx]
-                                        ? parseIsoDateUTC(cfDetail.periodStartDates[idx])
-                                        : addMonthsSafe(commDate, monthsPerPeriod * idx),
-                                    periodEnd: parseIsoDateUTC(r.date),
-                                    openingLiability: r.openingLiability.toNumber(),
-                                    payment: r.payment.toNumber(),
-                                    interestExpense: r.interestExpense.toNumber(),
-                                    principalReduction: r.principalReduction.toNumber(),
-                                    closingLiability: r.closingLiability.toNumber(),
-                                    openingRou: r.openingRou.toNumber(),
-                                    depreciationExpense: r.depreciationExpense.toNumber(),
-                                    closingRou: r.closingRou.toNumber(),
+                                create: body.schedule.map((r: any, idx: number) => ({
+                                    periodNumber: Number(r.period ?? idx + 1),
+                                    periodStart: addMonthsSafe(commDate, mpp * idx),
+                                    periodEnd: r.date ? parseIsoDateUTC(String(r.date)) : addMonthsSafe(commDate, mpp * (idx + 1)),
+                                    openingLiability: Number(r.openingBalance ?? r.openingLiability ?? 0),
+                                    payment: Number(r.payment ?? 0),
+                                    interestExpense: Number(r.interest ?? r.interestExpense ?? 0),
+                                    principalReduction: Number(r.principalReduction ?? Math.max(0, (Number(r.payment ?? 0)) - (Number(r.interest ?? 0)))),
+                                    closingLiability: Number(r.closingBalance ?? r.closingLiability ?? 0),
+                                    openingRou: Number(r.openingRou ?? 0),
+                                    depreciationExpense: Number(r.depreciation ?? r.depreciationExpense ?? 0),
+                                    closingRou: Number(r.closingRou ?? 0),
+                                    exchangeDifference: r.exchangeDifference != null ? Number(r.exchangeDifference) : null,
+                                    isTerminationRow: Boolean(r.isTerminationRow),
+                                    isExemptExpense: Boolean(r.isExemptExpense),
+                                    straightLineExpense: r.straightLineExpense != null ? Number(r.straightLineExpense) : null,
+                                    isActive: true,
                                 })),
                             },
                         },
-                    },
-                },
-            });
-
-            await db.auditLog.create({
-                data: {
-                    tenantId: request.user!.tenantId,
-                    userId: request.user!.uid,
-                    userEmail: request.user!.email,
-                    entityType: 'LEASE',
-                    entityId: created.id,
-                    action: 'CREATE',
-                    afterJson: JSON.stringify({ title: parsed.title, initialLiability: initial.initialLiability.toNumber(), initialRou: initial.initialRou.toNumber() }),
-                },
-            });
-
-            return reply.status(201).send({ status: 'success', data: created });
-        } catch (e: any) {
-            return reply.status(503).send({ status: 'error', message: 'Could not persist lease', detail: e.message });
-        }
-    });
-
-    // Update / Persist Edits, Modifications & Terminations on an Existing Lease
-    server.put('/api/leases/:id', { preHandler: [authenticate] }, async (request, reply) => {
-        try {
-            const { id } = request.params as { id: string };
-            const body = (request.body ?? {}) as Record<string, any>;
-            const db = getTenantScopedClient(request.user!.tenantId);
-            const existing = await db.lease.findFirst({ where: { id } });
-            if (!existing) {
-                return reply.status(404).send({ status: 'error', message: 'Lease not found' });
-            }
-
-            const activeLock = await db.periodCloseLock.findFirst({ orderBy: { lockedUntil: 'desc' } });
-            if (activeLock && body.effectiveDate) {
-                const effDate = parseIsoDateUTC(String(body.effectiveDate));
-                if (effDate <= activeLock.lockedUntil) {
-                    return reply.status(423).send({
-                        status: 'error',
-                        message: `Period locked until ${activeLock.lockedUntil.toISOString().split('T')[0]}. Cannot modify or terminate inside a closed period.`,
                     });
                 }
-            }
 
-            const commDate = body.commencementDate ? parseIsoDateUTC(String(body.commencementDate)) : existing.commencementDate;
-            const endDate = body.endDate ? parseIsoDateUTC(String(body.endDate)) : existing.endDate;
-            const updateData: Record<string, any> = {
-                ...(body.title != null ? { title: String(body.title) } : {}),
-                ...(body.contractReference != null ? { contractReference: String(body.contractReference) } : {}),
-                ...(body.vendor != null ? { vendor: String(body.vendor) } : {}),
-                ...(body.lessee != null ? { lessee: String(body.lessee) } : {}),
-                ...(body.lessor != null ? { lessor: String(body.lessor) } : {}),
-                ...(body.scope != null ? { scope: String(body.scope) } : {}),
-                ...(body.status != null ? { status: String(body.status) } : {}),
-                ...(body.approvalStatus != null ? { approvalStatus: String(body.approvalStatus) } : {}),
-                ...(body.currency != null ? { currency: String(body.currency) } : {}),
-                ...(body.initialDiscountRate != null ? { initialDiscountRate: Number(body.initialDiscountRate) } : {}),
-                commencementDate: commDate,
-                endDate,
-                ...(body.possessionDate !== undefined
-                    ? { possessionDate: body.possessionDate ? parseIsoDateUTC(String(body.possessionDate)) : null }
-                    : {}),
-                ...(body.leaseTermMonths != null ? { termMonths: Number(body.leaseTermMonths) } : {}),
-                ...(body.monthlyPayment != null ? { basePeriodicPayment: Number(body.monthlyPayment) } : {}),
-                ...(body.paymentFrequency != null ? { paymentFrequency: String(body.paymentFrequency) } : {}),
-                ...(body.paymentTiming != null ? { paymentTiming: String(body.paymentTiming) } : {}),
-                ...(body.paymentDayOfMonth !== undefined ? { paymentDayOfMonth: body.paymentDayOfMonth != null ? Number(body.paymentDayOfMonth) : null } : {}),
-                ...(body.ibrType != null ? { ibrType: String(body.ibrType) } : {}),
-                ...(body.securityDeposit != null ? { securityDeposit: Number(body.securityDeposit) } : {}),
-                ...(body.securityDepositRate != null ? { securityDepositRate: Number(body.securityDepositRate) } : {}),
-                ...(body.prepaidLeasePayments != null ? { prepaidLeasePayments: Number(body.prepaidLeasePayments) } : {}),
-                ...(body.initialDirectCosts != null ? { initialDirectCosts: Number(body.initialDirectCosts) } : {}),
-                ...(body.leaseIncentives != null ? { leaseIncentives: Number(body.leaseIncentives) } : {}),
-                ...(body.restorationCosts != null ? { restorationCosts: Number(body.restorationCosts) } : {}),
-                ...(body.restorationDiscountRate != null ? { restorationDiscountRate: Number(body.restorationDiscountRate) } : {}),
-                ...(body.rentFreePeriods != null ? { rentFreePeriods: Number(body.rentFreePeriods) } : {}),
-                ...(body.escalationRate != null ? { escalationRate: Number(body.escalationRate) } : {}),
-                ...(body.escalationFrequencyMonths != null ? { escalationFrequencyMonths: Number(body.escalationFrequencyMonths) } : {}),
-                ...(body.nonLeaseComponent != null ? { nonLeaseComponent: Number(body.nonLeaseComponent) } : {}),
-                ...(body.combineNonLeaseComponents != null ? { combineNonLeaseComponents: Boolean(body.combineNonLeaseComponents) } : {}),
-                ...(body.nonRecoverableGstRate != null ? { nonRecoverableGstRate: Number(body.nonRecoverableGstRate) } : {}),
-                ...(body.recoverableGstRate != null ? { gstRate: Number(body.recoverableGstRate) } : {}),
-                ...(body.tdsRate194I != null ? { tdsRate: Number(body.tdsRate194I) } : {}),
-                ...(body.extensionMonths != null ? { extensionMonths: Number(body.extensionMonths) } : {}),
-                ...(body.extensionReasonablyCertain != null ? { extensionReasonablyCertain: Boolean(body.extensionReasonablyCertain) } : {}),
-                ...(body.purchaseOptionPrice != null ? { purchaseOptionPrice: Number(body.purchaseOptionPrice) } : {}),
-                ...(body.purchaseOptionReasonablyCertain != null ? { purchaseOptionReasonablyCertain: Boolean(body.purchaseOptionReasonablyCertain) } : {}),
-                ...(body.ownershipTransfers != null ? { ownershipTransfers: Boolean(body.ownershipTransfers) } : {}),
-                ...(body.underlyingAssetUsefulLifeMonths !== undefined
-                    ? { usefulLifeMonths: body.underlyingAssetUsefulLifeMonths != null ? Number(body.underlyingAssetUsefulLifeMonths) : null }
-                    : {}),
-                ...(body.residualValueGuarantee != null ? { residualValueGuarantee: Number(body.residualValueGuarantee) } : {}),
-                ...(body.advanceAdjustedPeriods != null ? { advanceAdjustedPeriods: Number(body.advanceAdjustedPeriods) } : {}),
-                ...(body.proRataBrokenPeriods != null ? { proRataBrokenPeriods: Boolean(body.proRataBrokenPeriods) } : {}),
-                ...(Array.isArray(body.rentSlabs) ? { rentSlabsJson: body.rentSlabs.length > 0 ? JSON.stringify(body.rentSlabs) : null } : {}),
-                ...(Array.isArray(body.modificationHistory) ? { modificationHistoryJson: body.modificationHistory.length > 0 ? JSON.stringify(body.modificationHistory) : null } : {}),
-                ...(body.isExempt != null ? { isExempt: Boolean(body.isExempt) } : {}),
-                ...(body.exemptionType != null ? { exemptionType: String(body.exemptionType) } : {}),
-                ...(body.initialLiability != null ? { initialLiability: Number(body.initialLiability) } : {}),
-                ...(body.initialROU != null ? { initialRou: Number(body.initialROU) } : {}),
-            };
-
-            const updated = await db.lease.update({
-                where: { id },
-                data: updateData,
-            });
-
-            if (Array.isArray(body.schedule) && body.schedule.length > 0) {
-                // Deactivate previous active schedule rows and persist the latest event snapshot
-                await prisma.amortizationSchedule.updateMany({
-                    where: { event: { leaseId: id }, isActive: true },
-                    data: { isActive: false },
-                });
-                const eventType = body.status === 'TERMINATED'
-                    ? 'TERMINATION'
-                    : body.status === 'MODIFIED'
-                        ? 'MODIFICATION'
-                        : 'INITIAL_RECOGNITION';
-                const freq = String(body.paymentFrequency || existing.paymentFrequency || 'MONTHLY');
-                const mpp = Math.max(1, Math.round(12 / (FREQ_MAP[freq] || 12)));
-                await prisma.leaseEvent.create({
+                await db.auditLog.create({
                     data: {
-                        leaseId: id,
-                        eventType,
-                        effectiveDate: body.effectiveDate ? parseIsoDateUTC(String(body.effectiveDate)) : new Date(),
-                        revisedDiscountRate: Number(body.initialDiscountRate ?? existing.initialDiscountRate),
-                        newLiabilityBalance: Number(body.initialLiability ?? existing.initialLiability),
-                        schedules: {
-                            create: body.schedule.map((r: any, idx: number) => ({
-                                periodNumber: Number(r.period ?? idx + 1),
-                                periodStart: addMonthsSafe(commDate, mpp * idx),
-                                periodEnd: r.date ? parseIsoDateUTC(String(r.date)) : addMonthsSafe(commDate, mpp * (idx + 1)),
-                                openingLiability: Number(r.openingBalance ?? r.openingLiability ?? 0),
-                                payment: Number(r.payment ?? 0),
-                                interestExpense: Number(r.interest ?? r.interestExpense ?? 0),
-                                principalReduction: Number(r.principalReduction ?? ((Number(r.payment ?? 0)) - (Number(r.interest ?? 0)))),
-                                closingLiability: Number(r.closingBalance ?? r.closingLiability ?? 0),
-                                openingRou: Number(r.openingRou ?? 0),
-                                depreciationExpense: Number(r.depreciation ?? r.depreciationExpense ?? 0),
-                                closingRou: Number(r.closingRou ?? 0),
-                                isActive: true,
-                            })),
-                        },
+                        tenantId: request.user!.tenantId,
+                        userId: request.user!.uid,
+                        userEmail: request.user!.email,
+                        entityType: 'LEASE',
+                        entityId: id,
+                        action: body.status === 'TERMINATED' ? 'TERMINATE' : body.status === 'MODIFIED' ? 'MODIFY' : 'UPDATE',
+                        afterJson: JSON.stringify({ status: updated.status, title: updated.title }),
                     },
                 });
+
+                return reply.send({ status: 'success', data: updated });
+            } catch (e: any) {
+                return reply.status(503).send({ status: 'error', message: 'Could not update lease', detail: e.message });
             }
-
-            await db.auditLog.create({
-                data: {
-                    tenantId: request.user!.tenantId,
-                    userId: request.user!.uid,
-                    userEmail: request.user!.email,
-                    entityType: 'LEASE',
-                    entityId: id,
-                    action: body.status === 'TERMINATED' ? 'TERMINATE' : body.status === 'MODIFIED' ? 'MODIFY' : 'UPDATE',
-                    afterJson: JSON.stringify({ status: updated.status, title: updated.title }),
-                },
-            });
-
-            return reply.send({ status: 'success', data: updated });
-        } catch (e: any) {
-            return reply.status(503).send({ status: 'error', message: 'Could not update lease', detail: e.message });
         }
-    });
+    );
 
-    // Maker-Checker Lease Approval (ICFR)
+    // Maker-Checker Lease Approval (ICFR with self-approval & status guards)
     server.post(
         '/api/leases/:id/approve',
         { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN', 'REVIEWER'])] },
@@ -1435,6 +1945,24 @@ export function buildServer() {
             try {
                 const { id } = request.params as { id: string };
                 const db = getTenantScopedClient(request.user!.tenantId);
+                const existing = await db.lease.findFirst({ where: { id } });
+                if (!existing) {
+                    return reply.status(404).send({ status: 'error', message: 'Lease not found' });
+                }
+                if (existing.status === 'DRAFT' || existing.status === 'TERMINATED') {
+                    return reply.status(400).send({
+                        status: 'error',
+                        message: `Cannot approve a ${existing.status} lease. Submit active leases for Maker-Checker review.`,
+                    });
+                }
+                // Segregation of Duties: block self-approval in multi-user production workspaces
+                const isProdMultiUser = request.user!.uid !== 'dev-user' && request.user!.role !== 'SUPERADMIN';
+                if (isProdMultiUser && existing.createdBy && existing.createdBy === request.user!.uid) {
+                    return reply.status(403).send({
+                        status: 'error',
+                        message: 'ICFR Segregation of Duties: The preparer who created this lease cannot approve it.',
+                    });
+                }
                 const updated = await db.lease.update({
                     where: { id },
                     data: {
@@ -1461,7 +1989,24 @@ export function buildServer() {
         }
     );
 
-    // ICFR Period Close Lock
+    // ICFR Period Close Lock — List & Create
+    server.get('/api/period-locks', { preHandler: [authenticate] }, async (request, reply) => {
+        try {
+            const db = getTenantScopedClient(request.user!.tenantId);
+            const locks = await db.periodCloseLock.findMany({
+                orderBy: { lockedUntil: 'desc' },
+                take: 25,
+            });
+            return reply.send({
+                status: 'success',
+                activeLock: locks[0] ?? null,
+                locks,
+            });
+        } catch (e: any) {
+            return reply.status(503).send({ status: 'error', message: e.message });
+        }
+    });
+
     server.post(
         '/api/period-locks',
         { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN'])] },
@@ -1487,8 +2032,11 @@ export function buildServer() {
         }
     );
 
-    // Delete Lease (with ICFR Period Lock check)
-    server.delete('/api/leases/:id', { preHandler: [authenticate] }, async (request, reply) => {
+    // Delete Lease (with ICFR Period Lock & RBAC check)
+    server.delete(
+        '/api/leases/:id',
+        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN', 'PREPARER'])] },
+        async (request, reply) => {
         try {
             const { id } = request.params as { id: string };
             const db = getTenantScopedClient(request.user!.tenantId);
@@ -1521,9 +2069,206 @@ export function buildServer() {
         }
     });
 
+    // ─── 12B. PostgreSQL Workspace Users & Identity (/api/me, /api/users) ────
+    server.get('/api/me', { preHandler: [authenticate] }, async (request, reply) => {
+        const tenantId = request.user!.tenantId;
+        try {
+            const db = getTenantScopedClient(tenantId);
+            const [tenant, dbUser] = await Promise.all([
+                prisma.tenant.findUnique({ where: { id: tenantId } }),
+                db.user.findFirst({
+                    where: request.user!.email
+                        ? { OR: [{ ssoId: request.user!.uid }, { email: request.user!.email.toLowerCase() }] }
+                        : { ssoId: request.user!.uid },
+                }),
+            ]);
+            return reply.send({
+                status: 'success',
+                user: {
+                    uid: request.user!.uid,
+                    email: dbUser?.email || request.user!.email,
+                    fullName: dbUser?.fullName || 'Workspace User',
+                    role: dbUser?.role || request.user!.role,
+                    status: dbUser?.status || 'Active',
+                    tenantId,
+                    planTier: tenant?.subscriptionTier || 'STARTER',
+                    maxLeases: tenant?.maxLeases ?? 25,
+                    maxUsers: tenant?.maxUsers ?? 3,
+                },
+            });
+        } catch {
+            return reply.send({
+                status: 'success',
+                user: {
+                    uid: request.user!.uid,
+                    email: request.user!.email,
+                    fullName: 'Workspace Admin',
+                    role: request.user!.role,
+                    status: 'Active',
+                    tenantId,
+                    planTier: 'STARTER',
+                    maxLeases: 25,
+                    maxUsers: 3,
+                },
+            });
+        }
+    });
+
+    server.get(
+        '/api/users',
+        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN'])] },
+        async (request, reply) => {
+            try {
+                const db = getTenantScopedClient(request.user!.tenantId);
+                const users = await db.user.findMany({ orderBy: { createdAt: 'asc' } });
+                return reply.send({ status: 'success', data: users });
+            } catch (e: any) {
+                return reply.status(503).send({ status: 'error', message: e.message });
+            }
+        }
+    );
+
+    server.post(
+        '/api/users',
+        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN'])] },
+        async (request, reply) => {
+            const body = (request.body ?? {}) as Record<string, any>;
+            const email = String(body.email || '').trim().toLowerCase();
+            const fullName = String(body.fullName || body.name || 'Team Member').trim().slice(0, 120);
+            const requestedRole = String(body.role || 'VIEWER').trim().toUpperCase();
+            const allowedRoles = ['ADMIN', 'PREPARER', 'REVIEWER', 'AUDITOR', 'VIEWER'];
+            if (!email || !email.includes('@')) {
+                return reply.status(400).send({ status: 'error', message: 'Valid email address is required' });
+            }
+            if (!allowedRoles.includes(requestedRole)) {
+                return reply.status(400).send({ status: 'error', message: `Invalid role. Allowed: ${allowedRoles.join(', ')}` });
+            }
+
+            try {
+                const tenantId = request.user!.tenantId;
+                const db = getTenantScopedClient(tenantId);
+                const [tenant, currentUsersCount] = await Promise.all([
+                    prisma.tenant.findUnique({ where: { id: tenantId } }),
+                    db.user.count(),
+                ]);
+                const maxUsers = tenant?.maxUsers ?? 3;
+                if (currentUsersCount >= maxUsers) {
+                    return reply.status(403).send({
+                        status: 'error',
+                        message: `Seat limit reached (${maxUsers} users). Upgrade your plan to invite more team members.`,
+                    });
+                }
+
+                const created = await db.user.create({
+                    data: {
+                        tenantId,
+                        email,
+                        fullName,
+                        role: requestedRole,
+                        status: 'Invited',
+                        department: String(body.department || 'Finance').slice(0, 80),
+                        jobTitle: body.jobTitle ? String(body.jobTitle).slice(0, 80) : null,
+                        invitedBy: request.user!.uid,
+                    },
+                });
+                await db.auditLog.create({
+                    data: {
+                        tenantId,
+                        userId: request.user!.uid,
+                        userEmail: request.user!.email,
+                        entityType: 'USER',
+                        entityId: created.id,
+                        action: 'CREATE',
+                        afterJson: JSON.stringify({ email, role: requestedRole }),
+                    },
+                });
+                return reply.status(201).send({ status: 'success', data: created });
+            } catch (e: any) {
+                return reply.status(400).send({ status: 'error', message: e.message });
+            }
+        }
+    );
+
+    server.put(
+        '/api/users/:id',
+        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN'])] },
+        async (request, reply) => {
+            const { id } = request.params as { id: string };
+            const body = (request.body ?? {}) as Record<string, any>;
+            try {
+                const tenantId = request.user!.tenantId;
+                const db = getTenantScopedClient(tenantId);
+                const existing = await db.user.findFirst({ where: { id } });
+                if (!existing) {
+                    return reply.status(404).send({ status: 'error', message: 'User not found' });
+                }
+                const nextRole = body.role ? String(body.role).trim().toUpperCase() : existing.role;
+                const nextStatus = body.status ? String(body.status).trim() : existing.status;
+
+                // Protect against removing or suspending the last active workspace admin
+                if (existing.role === 'ADMIN' && (nextRole !== 'ADMIN' || nextStatus !== 'Active')) {
+                    const otherAdmins = await db.user.count({
+                        where: { role: 'ADMIN', status: 'Active', NOT: { id } },
+                    });
+                    if (otherAdmins === 0) {
+                        return reply.status(400).send({
+                            status: 'error',
+                            message: 'Cannot demote or suspend the last active Workspace Admin.',
+                        });
+                    }
+                }
+
+                const updated = await db.user.update({
+                    where: { id },
+                    data: {
+                        ...(body.fullName != null ? { fullName: String(body.fullName).slice(0, 120) } : {}),
+                        role: nextRole,
+                        status: nextStatus,
+                        ...(body.department != null ? { department: String(body.department).slice(0, 80) } : {}),
+                        ...(body.jobTitle !== undefined ? { jobTitle: body.jobTitle ? String(body.jobTitle).slice(0, 80) : null } : {}),
+                    },
+                });
+                if (updated.ssoId) {
+                    await syncFirebaseCustomClaims(updated.ssoId, tenantId, updated.role);
+                }
+                return reply.send({ status: 'success', data: updated });
+            } catch (e: any) {
+                return reply.status(400).send({ status: 'error', message: e.message });
+            }
+        }
+    );
+
+    server.delete(
+        '/api/users/:id',
+        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN'])] },
+        async (request, reply) => {
+            const { id } = request.params as { id: string };
+            try {
+                const db = getTenantScopedClient(request.user!.tenantId);
+                const existing = await db.user.findFirst({ where: { id } });
+                if (!existing) {
+                    return reply.status(404).send({ status: 'error', message: 'User not found' });
+                }
+                if (existing.role === 'ADMIN') {
+                    const otherAdmins = await db.user.count({
+                        where: { role: 'ADMIN', NOT: { id } },
+                    });
+                    if (otherAdmins === 0) {
+                        return reply.status(400).send({ status: 'error', message: 'Cannot delete the last Workspace Admin.' });
+                    }
+                }
+                await db.user.delete({ where: { id } });
+                return reply.send({ status: 'success', id });
+            } catch (e: any) {
+                return reply.status(400).send({ status: 'error', message: e.message });
+            }
+        }
+    );
+
     // ─── 13. Tenant & Workspace Profile Persistence ──────────────────────────
     const localProfileFallback = new Map<string, Record<string, any>>();
     const localLeadsFallback: Array<Record<string, any>> = [];
+    const pendingBillingOrders = new Map<string, { tenantId: string; planTier: PlanTierKey; billingCycle: BillingCycleKey; totalAmountInr: number }>();
 
     server.get('/api/profile', { preHandler: [authenticate] }, async (request, reply) => {
         const tenantId = request.user!.tenantId;
@@ -1562,7 +2307,10 @@ export function buildServer() {
         });
     });
 
-    server.put('/api/profile', { preHandler: [authenticate] }, async (request, reply) => {
+    server.put(
+        '/api/profile',
+        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN'])] },
+        async (request, reply) => {
         const tenantId = request.user!.tenantId;
         const body = (request.body || {}) as Record<string, any>;
         const sanitized = {
@@ -1676,157 +2424,264 @@ export function buildServer() {
         }
     });
 
-    server.post('/api/billing/create-order', { preHandler: [authenticate] }, async (request, reply) => {
-        const body = (request.body || {}) as { planTier?: string; billingCycle?: string };
-        const tier = (body.planTier || 'PROFESSIONAL').toUpperCase() as PlanTierKey;
-        const cycle = (body.billingCycle || 'ANNUAL').toUpperCase() as BillingCycleKey;
+    server.post(
+        '/api/billing/create-order',
+        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN'])] },
+        async (request, reply) => {
+            const body = (request.body || {}) as { planTier?: string; billingCycle?: string };
+            const tier = (body.planTier || 'PROFESSIONAL').toUpperCase() as PlanTierKey;
+            const cycle = (body.billingCycle || 'ANNUAL').toUpperCase() as BillingCycleKey;
 
-        if (!PLAN_CATALOG[tier] || (cycle !== 'MONTHLY' && cycle !== 'ANNUAL')) {
-            return reply.status(400).send({ status: 'error', error: 'Invalid planTier or billingCycle' });
-        }
+            if (!PLAN_CATALOG[tier] || (cycle !== 'MONTHLY' && cycle !== 'ANNUAL')) {
+                return reply.status(400).send({ status: 'error', error: 'Invalid planTier or billingCycle' });
+            }
 
-        const pricing = computePlanPricing(tier, cycle);
+            const pricing = computePlanPricing(tier, cycle);
 
-        if (!isRazorpayConfigured()) {
-            return reply.send({
-                status: 'pending_gateway',
-                razorpayConfigured: false,
-                message: `Order summary prepared for ${pricing.plan.name} (${cycle}). Razorpay merchant keys are not yet configured on this server.`,
-                baseAmountInr: pricing.baseAmountInr,
-                gstAmountInr: pricing.gstAmountInr,
-                totalAmountInr: pricing.totalAmountInr,
-            });
-        }
-
-        try {
-            const receipt = `FT-${Date.now()}`;
-            const order = await createRazorpayOrder({
-                amountPaise: pricing.totalAmountPaise,
-                receipt,
-                notes: {
-                    tenantId: request.user!.tenantId,
-                    planTier: tier,
-                    billingCycle: cycle,
-                },
-            });
-            return reply.send({
-                status: 'success',
-                razorpayConfigured: true,
-                keyId: process.env.RAZORPAY_KEY_ID,
-                orderId: order.id,
-                baseAmountInr: pricing.baseAmountInr,
-                gstAmountInr: pricing.gstAmountInr,
-                totalAmountInr: pricing.totalAmountInr,
-                message: 'Razorpay order created. Complete payment to activate your plan immediately.',
-            });
-        } catch (e: any) {
-            return reply.status(502).send({ status: 'error', error: e.message });
-        }
-    });
-
-    server.post('/api/billing/verify-payment', { preHandler: [authenticate] }, async (request, reply) => {
-        const body = (request.body || {}) as {
-            razorpayOrderId?: string;
-            razorpayPaymentId?: string;
-            razorpaySignature?: string;
-            planTier?: string;
-            billingCycle?: string;
-        };
-        const secret = process.env.RAZORPAY_KEY_SECRET || '';
-        const tier = (body.planTier || 'PROFESSIONAL').toUpperCase() as PlanTierKey;
-        const cycle = (body.billingCycle || 'ANNUAL').toUpperCase() as BillingCycleKey;
-
-        if (!PLAN_CATALOG[tier]) {
-            return reply.status(400).send({ status: 'error', error: 'Invalid planTier' });
-        }
-        if (
-            !verifyRazorpayPaymentSignature(
-                body.razorpayOrderId || '',
-                body.razorpayPaymentId || '',
-                body.razorpaySignature || '',
-                secret
-            )
-        ) {
-            return reply.status(400).send({ status: 'error', error: 'Invalid Razorpay HMAC payment signature' });
-        }
-
-        const pricing = computePlanPricing(tier, cycle);
-        const now = new Date();
-        const periodEnd = new Date(now.getTime() + (cycle === 'ANNUAL' ? 365 : 30) * 86400000);
-        const invoiceNumber = `FT-INV-${now.getFullYear()}-${String(Date.now()).slice(-6)}`;
-        const tenantId = request.user!.tenantId;
-
-        try {
-            const db = getTenantScopedClient(tenantId);
-            await prisma.tenant.upsert({
-                where: { id: tenantId },
-                update: { subscriptionTier: tier, maxLeases: pricing.plan.maxLeases },
-                create: {
-                    id: tenantId,
-                    name: 'Workspace Organisation',
-                    subscriptionTier: tier,
-                    maxLeases: pricing.plan.maxLeases,
-                },
-            });
-            await db.subscription.create({
-                data: {
-                    tenantId,
-                    planTier: tier,
-                    billingCycle: cycle,
-                    status: 'ACTIVE',
-                    mrr: pricing.mrrInr,
-                    razorpayOrderId: body.razorpayOrderId,
-                    razorpayPaymentId: body.razorpayPaymentId,
-                    startDate: now,
-                    endDate: periodEnd,
-                },
-            });
-            const invoice = await db.billingInvoice.create({
-                data: {
-                    tenantId,
-                    invoiceNumber,
-                    planTier: tier,
-                    billingCycle: cycle,
-                    description: pricing.description,
+            if (!isRazorpayConfigured()) {
+                return reply.send({
+                    status: 'pending_gateway',
+                    razorpayConfigured: false,
+                    message: `Order summary prepared for ${pricing.plan.name} (${cycle}). Razorpay merchant keys are not yet configured on this server.`,
                     baseAmountInr: pricing.baseAmountInr,
                     gstAmountInr: pricing.gstAmountInr,
                     totalAmountInr: pricing.totalAmountInr,
-                    status: 'PAID',
-                    razorpayOrderId: body.razorpayOrderId,
-                    razorpayPaymentId: body.razorpayPaymentId,
-                },
-            });
-            return reply.send({ status: 'success', invoice, planTier: tier });
-        } catch (e: any) {
-            return reply.status(503).send({ status: 'error', error: e.message });
+                });
+            }
+
+            try {
+                const tenantId = request.user!.tenantId;
+                const receipt = `FT-${Date.now()}`;
+                const order = await createRazorpayOrder({
+                    amountPaise: pricing.totalAmountPaise,
+                    receipt,
+                    notes: {
+                        tenantId,
+                        planTier: tier,
+                        billingCycle: cycle,
+                    },
+                });
+                // Record authoritative server-side order metadata so verify-payment cannot be price-manipulated
+                pendingBillingOrders.set(order.id, {
+                    tenantId,
+                    planTier: tier,
+                    billingCycle: cycle,
+                    totalAmountInr: pricing.totalAmountInr,
+                });
+                try {
+                    const db = getTenantScopedClient(tenantId);
+                    await db.billingInvoice.create({
+                        data: {
+                            tenantId,
+                            invoiceNumber: `FT-ORD-${Date.now()}-${String(Math.floor(Math.random() * 999)).padStart(3, '0')}`,
+                            planTier: tier,
+                            billingCycle: cycle,
+                            description: pricing.description,
+                            baseAmountInr: pricing.baseAmountInr,
+                            gstAmountInr: pricing.gstAmountInr,
+                            totalAmountInr: pricing.totalAmountInr,
+                            status: 'PENDING',
+                            razorpayOrderId: order.id,
+                        },
+                    });
+                } catch {
+                    // Memory map remains authoritative fallback if DB unavailable
+                }
+
+                return reply.send({
+                    status: 'success',
+                    razorpayConfigured: true,
+                    keyId: process.env.RAZORPAY_KEY_ID,
+                    orderId: order.id,
+                    baseAmountInr: pricing.baseAmountInr,
+                    gstAmountInr: pricing.gstAmountInr,
+                    totalAmountInr: pricing.totalAmountInr,
+                    message: 'Razorpay order created. Complete payment to activate your plan immediately.',
+                });
+            } catch (e: any) {
+                return reply.status(502).send({ status: 'error', error: e.message });
+            }
         }
-    });
+    );
+
+    server.post(
+        '/api/billing/verify-payment',
+        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN'])] },
+        async (request, reply) => {
+            const body = (request.body || {}) as {
+                razorpayOrderId?: string;
+                razorpayPaymentId?: string;
+                razorpaySignature?: string;
+                planTier?: string;
+                billingCycle?: string;
+            };
+            const secret = process.env.RAZORPAY_KEY_SECRET || '';
+            const orderId = String(body.razorpayOrderId || '').trim();
+            const paymentId = String(body.razorpayPaymentId || '').trim();
+
+            if (
+                !verifyRazorpayPaymentSignature(
+                    orderId,
+                    paymentId,
+                    body.razorpaySignature || '',
+                    secret
+                )
+            ) {
+                return reply.status(400).send({ status: 'error', error: 'Invalid Razorpay HMAC payment signature' });
+            }
+
+            const tenantId = request.user!.tenantId;
+            try {
+                const db = getTenantScopedClient(tenantId);
+
+                // Idempotency guard: if this paymentId was already verified, return the existing invoice
+                const alreadyPaid = await db.billingInvoice.findFirst({
+                    where: { razorpayPaymentId: paymentId, status: 'PAID' },
+                });
+                if (alreadyPaid) {
+                    return reply.send({ status: 'success', idempotent: true, invoice: alreadyPaid, planTier: alreadyPaid.planTier });
+                }
+
+                // Resolve authoritative tier & cycle from server-stored order (NEVER trust client-supplied tier)
+                const pendingDbOrder = await db.billingInvoice.findFirst({
+                    where: { razorpayOrderId: orderId, status: 'PENDING' },
+                });
+                const memOrder = pendingBillingOrders.get(orderId);
+                if (memOrder && memOrder.tenantId !== tenantId) {
+                    return reply.status(403).send({ status: 'error', error: 'Order does not belong to this workspace' });
+                }
+                const authoritativeTier = (pendingDbOrder?.planTier || memOrder?.planTier || '') as PlanTierKey;
+                const authoritativeCycle = (pendingDbOrder?.billingCycle || memOrder?.billingCycle || '') as BillingCycleKey;
+
+                if (!authoritativeTier || !PLAN_CATALOG[authoritativeTier] || (authoritativeCycle !== 'MONTHLY' && authoritativeCycle !== 'ANNUAL')) {
+                    return reply.status(400).send({
+                        status: 'error',
+                        error: 'Order not found or expired on server. Please initiate checkout again.',
+                    });
+                }
+
+                const pricing = computePlanPricing(authoritativeTier, authoritativeCycle);
+                const now = new Date();
+                const periodEnd = new Date(now.getTime() + (authoritativeCycle === 'ANNUAL' ? 365 : 30) * 86400000);
+                const invoiceNumber = `FT-INV-${now.getFullYear()}-${String(Date.now()).slice(-6)}`;
+
+                await prisma.tenant.upsert({
+                    where: { id: tenantId },
+                    update: {
+                        subscriptionTier: authoritativeTier,
+                        maxLeases: pricing.plan.maxLeases,
+                        maxUsers: pricing.plan.maxUsers,
+                    },
+                    create: {
+                        id: tenantId,
+                        name: 'Workspace Organisation',
+                        subscriptionTier: authoritativeTier,
+                        maxLeases: pricing.plan.maxLeases,
+                        maxUsers: pricing.plan.maxUsers,
+                    },
+                });
+                // Deactivate prior active/trial subscriptions before activating the new one
+                await db.subscription.updateMany({
+                    where: { status: { in: ['ACTIVE', 'TRIAL'] } },
+                    data: { status: 'SUPERSEDED' },
+                });
+                await db.subscription.create({
+                    data: {
+                        tenantId,
+                        planTier: authoritativeTier,
+                        billingCycle: authoritativeCycle,
+                        status: 'ACTIVE',
+                        mrr: pricing.mrrInr,
+                        razorpayOrderId: orderId,
+                        razorpayPaymentId: paymentId,
+                        startDate: now,
+                        endDate: periodEnd,
+                    },
+                });
+                const invoice = pendingDbOrder
+                    ? await db.billingInvoice.update({
+                        where: { id: pendingDbOrder.id },
+                        data: {
+                            invoiceNumber,
+                            status: 'PAID',
+                            razorpayPaymentId: paymentId,
+                        },
+                    })
+                    : await db.billingInvoice.create({
+                        data: {
+                            tenantId,
+                            invoiceNumber,
+                            planTier: authoritativeTier,
+                            billingCycle: authoritativeCycle,
+                            description: pricing.description,
+                            baseAmountInr: pricing.baseAmountInr,
+                            gstAmountInr: pricing.gstAmountInr,
+                            totalAmountInr: pricing.totalAmountInr,
+                            status: 'PAID',
+                            razorpayOrderId: orderId,
+                            razorpayPaymentId: paymentId,
+                        },
+                    });
+                pendingBillingOrders.delete(orderId);
+                return reply.send({ status: 'success', invoice, planTier: authoritativeTier });
+            } catch (e: any) {
+                return reply.status(503).send({ status: 'error', error: e.message });
+            }
+        }
+    );
 
     server.post('/api/billing/webhook', async (request, reply) => {
         const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || '';
         const sig = String(request.headers['x-razorpay-signature'] || '');
-        const rawPayload = JSON.stringify(request.body || {});
+        const rawPayload = String((request as any).rawBody ?? JSON.stringify(request.body || {}));
         if (!verifyRazorpayWebhookSignature(rawPayload, sig, webhookSecret)) {
             return reply.status(401).send({ status: 'error', error: 'Invalid webhook signature' });
         }
-        return reply.send({ status: 'received' });
-    });
-
-    server.post('/api/billing/cancel', { preHandler: [authenticate] }, async (request, reply) => {
+        const eventBody = (request.body ?? {}) as Record<string, any>;
+        const eventName = String(eventBody.event || '');
         try {
-            const db = getTenantScopedClient(request.user!.tenantId);
-            const latest = await db.subscription.findFirst({ orderBy: { createdAt: 'desc' } });
-            if (latest) {
-                await db.subscription.update({
-                    where: { id: latest.id },
-                    data: { status: 'CANCELLED' },
-                });
+            if (eventName === 'payment.failed') {
+                const orderId = eventBody?.payload?.payment?.entity?.order_id;
+                if (orderId) {
+                    await prisma.billingInvoice.updateMany({
+                        where: { razorpayOrderId: String(orderId), status: 'PENDING' },
+                        data: { status: 'FAILED' },
+                    });
+                }
+            } else if (eventName === 'refund.processed') {
+                const paymentId = eventBody?.payload?.refund?.entity?.payment_id;
+                if (paymentId) {
+                    await prisma.billingInvoice.updateMany({
+                        where: { razorpayPaymentId: String(paymentId) },
+                        data: { status: 'REFUNDED' },
+                    });
+                }
             }
         } catch {
-            // Non-fatal in local sandbox
+            // Acknowledge webhook cleanly to prevent retry storms
         }
-        return reply.send({ status: 'success', subscriptionStatus: 'CANCELLED' });
+        return reply.send({ status: 'received', event: eventName });
     });
+
+    server.post(
+        '/api/billing/cancel',
+        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN'])] },
+        async (request, reply) => {
+            try {
+                const db = getTenantScopedClient(request.user!.tenantId);
+                const latest = await db.subscription.findFirst({ orderBy: { createdAt: 'desc' } });
+                if (latest) {
+                    await db.subscription.update({
+                        where: { id: latest.id },
+                        data: { status: 'CANCELLED' },
+                    });
+                }
+            } catch {
+                // Non-fatal in local sandbox
+            }
+            return reply.send({ status: 'success', subscriptionStatus: 'CANCELLED' });
+        }
+    );
 
     // ─── 15. Public Demo / Pilot Lead Capture + Live Admin Overview ──────────
     server.post('/api/leads', async (request, reply) => {
@@ -1868,7 +2723,7 @@ export function buildServer() {
 
     server.get(
         '/api/admin/overview',
-        { preHandler: [authenticate, requireRole(['SUPERADMIN', 'ADMIN'])] },
+        { preHandler: [authenticate, requireRole(['SUPERADMIN'])] },
         async (_request, reply) => {
             try {
                 const [tenants, totalLeases, activeSubscriptions, recentLeads] = await Promise.all([
@@ -1944,6 +2799,29 @@ export function buildServer() {
 if (require.main === module) {
     const start = async () => {
         const server = buildServer();
+
+        // Zero-downtime graceful shutdown for load-balanced replicas (Render / K8s / Nginx / PM2)
+        const shutdown = async (signal: string) => {
+            server.log.info({ signal }, 'Received shutdown signal — marking instance draining');
+            if (typeof (server as any).markShuttingDown === 'function') {
+                (server as any).markShuttingDown();
+            }
+            const drainMs = Math.max(0, parseInt(process.env.SHUTDOWN_DRAIN_MS || '0', 10) || 0);
+            if (drainMs > 0) {
+                await new Promise((r) => setTimeout(r, drainMs));
+            }
+            try {
+                await server.close();
+                await prisma.$disconnect();
+                process.exit(0);
+            } catch (err) {
+                server.log.error(err, 'Error during graceful shutdown');
+                process.exit(1);
+            }
+        };
+        process.once('SIGTERM', () => void shutdown('SIGTERM'));
+        process.once('SIGINT', () => void shutdown('SIGINT'));
+
         try {
             const port = parseInt(process.env.PORT || '3000', 10);
             await server.listen({ port, host: '0.0.0.0' });

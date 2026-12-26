@@ -65,8 +65,7 @@ class _AdminPageState extends ConsumerState<AdminPage> {
   @override
   Widget build(BuildContext context) {
     final profile = ref.watch(authProfileProvider).valueOrNull;
-    final isAdmin =
-        profile?.role == Role.superAdmin || profile?.role == Role.userAdmin;
+    final isAdmin = profile?.role == Role.superAdmin;
 
     if (!isAdmin) {
       return Center(

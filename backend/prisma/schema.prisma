@@ -24,6 +24,7 @@ model Tenant {
   twoFactorEnabled   Boolean           @default(false)
   subscriptionTier   String            @default("STARTER") // STARTER, PROFESSIONAL, ENTERPRISE
   maxLeases          Int               @default(25)
+  maxUsers           Int               @default(3)
   status             String            @default("ACTIVE")
   createdAt          DateTime          @default(now())
   updatedAt          DateTime          @updatedAt
@@ -37,14 +38,25 @@ model Tenant {
 }
 
 model User {
-  id       String  @id @default(uuid())
-  tenantId String
-  fullName String  @default("Workspace Admin")
-  role     String  @default("VIEWER") // SUPERADMIN, ADMIN, PREPARER, REVIEWER, AUDITOR, VIEWER
-  ssoId    String?
-  email    String  @unique
+  id           String    @id @default(uuid())
+  tenantId     String
+  fullName     String    @default("Workspace Admin")
+  role         String    @default("VIEWER") // SUPERADMIN, ADMIN, PREPARER, REVIEWER, AUDITOR, VIEWER
+  status       String    @default("Active") // Active, Invited, Suspended
+  department   String    @default("Finance")
+  jobTitle     String?
+  invitedBy    String?
+  ssoId        String?
+  email        String    @unique
+  lastActiveAt DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
 
-  tenant   Tenant  @relation(fields: [tenantId], references: [id])
+  tenant       Tenant    @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, role])
+  @@index([ssoId])
 }
 
 model Subscription {
@@ -55,12 +67,16 @@ model Subscription {
   status            String   @default("TRIAL") // TRIAL, ACTIVE, CANCELLED, PAST_DUE
   mrr               Decimal  @db.Decimal(19, 4)
   razorpayOrderId   String?
-  razorpayPaymentId String?
+  razorpayPaymentId String?  @unique
   startDate         DateTime
   endDate           DateTime
   createdAt         DateTime @default(now())
 
   tenant            Tenant   @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@index([status])
+  @@index([razorpayOrderId])
 }
 
 model BillingInvoice {
@@ -75,10 +91,14 @@ model BillingInvoice {
   totalAmountInr    Decimal  @db.Decimal(19, 2)
   status            String   @default("PAID") // PAID, PENDING, FAILED, REFUNDED
   razorpayOrderId   String?
-  razorpayPaymentId String?
+  razorpayPaymentId String?  @unique
   createdAt         DateTime @default(now())
 
   tenant            Tenant   @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@index([status])
+  @@index([razorpayOrderId])
 }
 
 model DemoLead {
@@ -92,6 +112,9 @@ model DemoLead {
   source         String   @default("website")
   status         String   @default("NEW") // NEW, CONTACTED, DEMO_DONE, PILOT, CONVERTED
   createdAt      DateTime @default(now())
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([email])
 }
 
 model Lease {
@@ -105,6 +128,8 @@ model Lease {
   spotFxRate                      Decimal   @default(1.0) @db.Decimal(12, 6)
   status                          String    @default("DRAFT") // DRAFT, ACTIVE, MODIFIED, TERMINATED
   approvalStatus                  String    @default("DRAFT") // DRAFT, PENDING_REVIEW, APPROVED, LOCKED
+  createdBy                       String?
+  updatedBy                       String?
   approvedBy                      String?
   approvedAt                      DateTime?
 
@@ -161,6 +186,13 @@ model Lease {
   isExempt                        Boolean   @default(false)
   exemptionType                   String    @default("NONE") // NONE, SHORT_TERM, LOW_VALUE
 
+  // Termination & Asset Metadata (Ind AS 116.46(a))
+  terminationDate                 DateTime?
+  terminationReason               String?
+  terminationGainLoss             Decimal?  @db.Decimal(19, 4)
+  terminationPenalty              Decimal?  @db.Decimal(19, 4)
+  assetDetailsJson                String?
+
   // Immutable Day-1 Initial Recognition Balances (NEVER overwritten on modification)
   initialLiability                Decimal   @default(0) @db.Decimal(19, 4)
   initialRou                      Decimal   @default(0) @db.Decimal(19, 4)
@@ -173,6 +205,14 @@ model Lease {
   tenant                          Tenant             @relation(fields: [tenantId], references: [id])
   events                          LeaseEvent[]
   transitions                     TransitionRecord[]
+
+  @@index([tenantId, status])
+  @@index([tenantId, approvalStatus])
+  @@index([tenantId, scope])
+  @@index([tenantId, commencementDate, endDate])
+  @@index([tenantId, isExempt])
+  @@index([tenantId, contractReference])
+  @@index([tenantId, createdBy])
 }
 
 model LeaseEvent {
@@ -192,6 +232,9 @@ model LeaseEvent {
   lease               Lease                  @relation(fields: [leaseId], references: [id], onDelete: Cascade)
   cashFlows           CashFlowInput[]
   schedules           AmortizationSchedule[]
+
+  @@index([leaseId, recordedAt])
+  @@index([leaseId, eventType, effectiveDate])
 }
 
 model CashFlowInput {
@@ -202,6 +245,8 @@ model CashFlowInput {
   paymentType  String     // BASE_RENT, VARIABLE_INDEX, INCENTIVE, PURCHASE_OPTION, RVG
 
   event        LeaseEvent @relation(fields: [leaseEventId], references: [id], onDelete: Cascade)
+
+  @@index([leaseEventId, paymentDate])
 }
 
 model AmortizationSchedule {
@@ -219,9 +264,15 @@ model AmortizationSchedule {
   depreciationExpense Decimal    @db.Decimal(19, 4)
   closingRou          Decimal    @db.Decimal(19, 4)
   exchangeDifference  Decimal?   @db.Decimal(19, 4)
+  isTerminationRow    Boolean    @default(false)
+  isExemptExpense     Boolean    @default(false)
+  straightLineExpense Decimal?   @db.Decimal(19, 4)
   isActive            Boolean    @default(true)
 
   event               LeaseEvent @relation(fields: [leaseEventId], references: [id], onDelete: Cascade)
+
+  @@index([leaseEventId, isActive, periodNumber])
+  @@index([leaseEventId, periodEnd])
 }
 
 model TransitionRecord {
@@ -235,6 +286,8 @@ model TransitionRecord {
   createdAt              DateTime @default(now())
 
   lease                  Lease    @relation(fields: [leaseId], references: [id], onDelete: Cascade)
+
+  @@index([leaseId, transitionDate])
 }
 
 model PeriodCloseLock {
@@ -246,6 +299,8 @@ model PeriodCloseLock {
   lockedAt    DateTime @default(now())
 
   tenant      Tenant   @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId, lockedUntil(sort: Desc)])
 }
 
 model AuditLog {
@@ -261,4 +316,7 @@ model AuditLog {
   createdAt  DateTime @default(now())
 
   tenant     Tenant   @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@index([tenantId, entityType, entityId])
 }

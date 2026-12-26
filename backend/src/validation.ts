@@ -21,7 +21,7 @@ const leaseBaseSchema = z.object({
     lessee: z.string().optional(),
     lessor: z.string().optional(),
     status: z.string().optional(),
-    scope: z.enum(['PROPERTY', 'VEHICLE', 'EQUIPMENT', 'OTHER']).optional().default('PROPERTY'),
+    scope: z.enum(['PROPERTY', 'VEHICLE', 'EQUIPMENT', 'IT', 'LAND', 'OTHER']).optional().default('PROPERTY'),
     currency: z.string().optional().default('INR'),
     functionalCurrency: z.string().optional().default('INR'),
     spotFxRate: z.number().positive().optional().default(1.0),
@@ -143,7 +143,8 @@ export const portfolioExportSchema = z.object({
         taxRate: z.number().min(0).max(100).optional().default(25.0),
         companyName: z.string().optional(),
         cinNumber: z.string().optional(),
-        leases: z.array(z.any()).max(200, 'Maximum 200 leases for portfolio export'),
+        source: z.enum(['payload', 'database']).optional().default('payload'),
+        leases: z.array(z.any()).max(5000, 'Maximum 5,000 leases for portfolio export').optional().default([]),
     }),
 });
 
@@ -152,7 +153,8 @@ export const reportingSchema = z.object({
         reportingDate: flexibleIsoDate.optional(),
         periodStartDate: flexibleIsoDate.optional(),
         taxRate: z.number().min(0).max(100).optional().default(25.0),
-        leases: z.array(z.any()),
+        source: z.enum(['payload', 'database']).optional().default('payload'),
+        leases: z.array(z.any()).optional().default([]),
     }),
 });
 

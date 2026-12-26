@@ -222,6 +222,14 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
                     double.tryParse('${sm['depreciationExpense'] ?? 0}') ?? 0.0,
                 'closingRou':
                     double.tryParse('${sm['closingRou'] ?? 0}') ?? 0.0,
+                if (sm['exchangeDifference'] != null)
+                  'exchangeDifference':
+                      double.tryParse('${sm['exchangeDifference']}') ?? 0.0,
+                if (sm['isTerminationRow'] == true) 'isTerminationRow': true,
+                if (sm['isExemptExpense'] == true) 'isExemptExpense': true,
+                if (sm['straightLineExpense'] != null)
+                  'straightLineExpense':
+                      double.tryParse('${sm['straightLineExpense']}') ?? 0.0,
               };
             }).toList();
 
@@ -333,6 +341,28 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
                   double.tryParse('${map['residualValueGuarantee'] ?? 0}') ?? 0.0,
               isExempt: (map['isExempt'] as bool?) ?? false,
               exemptionType: (map['exemptionType'] ?? 'NONE').toString(),
+              terminationDate: map['terminationDate'] != null
+                  ? DateTime.tryParse(map['terminationDate'].toString())
+                  : null,
+              terminationReason: map['terminationReason']?.toString(),
+              terminationGainLoss: map['terminationGainLoss'] != null
+                  ? double.tryParse('${map['terminationGainLoss']}')
+                  : null,
+              terminationPenalty: map['terminationPenalty'] != null
+                  ? double.tryParse('${map['terminationPenalty']}')
+                  : null,
+              assetDetails: map['assetDetailsJson'] != null &&
+                      map['assetDetailsJson'].toString().isNotEmpty
+                  ? (() {
+                      try {
+                        return Map<String, dynamic>.from(
+                          jsonDecode(map['assetDetailsJson'].toString()) as Map,
+                        );
+                      } catch (_) {
+                        return const <String, dynamic>{};
+                      }
+                    })()
+                  : const {},
               modificationHistory: parsedMods,
               schedule: schedule,
             );
@@ -351,10 +381,34 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
 
   void _persistToStorage() {
     try {
-      writeLocalStorage(
-        _kStorageKey,
-        jsonEncode(state.map((c) => c.toJson()).toList()),
+      // Protect against 5 MB browser localStorage quota on large portfolios:
+      // strip verbose GL journals when > 40 leases, and gracefully skip schedules if > 3.8 MB
+      final compact = state.length > 40;
+      final serialized = jsonEncode(
+        state.map((c) {
+          final m = c.toJson();
+          if (compact) {
+            m.remove('journals');
+          }
+          return m;
+        }).toList(),
       );
+      if (serialized.length <= 3800000) {
+        writeLocalStorage(_kStorageKey, serialized);
+      } else {
+        // Fallback: store lean contract headers (PostgreSQL remains source of truth for full schedules)
+        final lean = jsonEncode(
+          state.map((c) {
+            final m = c.toJson();
+            m.remove('journals');
+            m['schedule'] = const [];
+            m['securityDepositSchedule'] = const [];
+            m['restorationSchedule'] = const [];
+            return m;
+          }).toList(),
+        );
+        writeLocalStorage(_kStorageKey, lean);
+      }
     } catch (_) {
       // Ignore storage quota issues
     }
@@ -427,10 +481,21 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
       'exemptionType': contract.exemptionType,
       'initialLiability': contract.initialLiability,
       'initialROU': contract.initialROU,
+      if (contract.terminationDate != null)
+        'terminationDate':
+            contract.terminationDate!.toIso8601String().split('T')[0],
+      if (contract.terminationReason != null)
+        'terminationReason': contract.terminationReason,
+      if (contract.terminationGainLoss != null)
+        'terminationGainLoss': contract.terminationGainLoss,
+      if (contract.terminationPenalty != null)
+        'terminationPenalty': contract.terminationPenalty,
+      if (contract.assetDetails.isNotEmpty) 'assetDetails': contract.assetDetails,
       if (contract.modificationHistory.isNotEmpty)
         'modificationHistory':
             contract.modificationHistory.map((m) => m.toJson()).toList(),
       if (includeSchedule) 'schedule': contract.schedule,
+      if (includeSchedule) 'preserveProvidedSchedule': true,
       if (effectiveDateIso != null) 'effectiveDate': effectiveDateIso,
     };
   }
@@ -441,7 +506,9 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
           .post(
             Uri.parse('$_kApiBase/api/leases'),
             headers: await _authHeaders(),
-            body: jsonEncode(_buildBackendPayload(contract)),
+            body: jsonEncode(
+              _buildBackendPayload(contract, includeSchedule: contract.schedule.isNotEmpty),
+            ),
           )
           .timeout(const Duration(seconds: 6));
 
@@ -458,6 +525,55 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
       }
     } catch (_) {
       // Silent fallback if PostgreSQL DB is offline in local sandbox
+    }
+  }
+
+  Future<void> _syncBulkCreateToBackend(List<LeaseContractModel> contracts) async {
+    final persistable = contracts.where((c) => c.status != 'DRAFT').toList();
+    if (persistable.isEmpty) return;
+
+    const chunkSize = 100;
+    for (var start = 0; start < persistable.length; start += chunkSize) {
+      final chunk = persistable.sublist(
+        start,
+        start + chunkSize > persistable.length ? persistable.length : start + chunkSize,
+      );
+      try {
+        final res = await http
+            .post(
+              Uri.parse('$_kApiBase/api/leases/bulk-create'),
+              headers: await _authHeaders(),
+              body: jsonEncode({
+                'leases': chunk
+                    .map((c) => _buildBackendPayload(c, includeSchedule: c.schedule.isNotEmpty))
+                    .toList(),
+              }),
+            )
+            .timeout(const Duration(seconds: 30));
+        if (res.statusCode == 201 || res.statusCode == 200) {
+          final body = jsonDecode(res.body) as Map<String, dynamic>;
+          final created = (body['created'] as List?) ?? const [];
+          if (created.isNotEmpty) {
+            final idMap = <String, String>{};
+            for (final item in created) {
+              final m = Map<String, dynamic>.from(item as Map);
+              final idx = (m['clientIndex'] as num?)?.toInt();
+              final serverId = m['id']?.toString();
+              if (idx != null && idx >= 0 && idx < chunk.length && serverId != null && serverId.isNotEmpty) {
+                idMap[chunk[idx].id] = serverId;
+              }
+            }
+            if (idMap.isNotEmpty) {
+              state = state
+                  .map((c) => idMap.containsKey(c.id) ? c.copyWith(id: idMap[c.id]) : c)
+                  .toList();
+              _persistToStorage();
+            }
+          }
+        }
+      } catch (_) {
+        // Offline fallback: localStorage retains imported contracts
+      }
     }
   }
 
@@ -554,9 +670,7 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
     if (contracts.isEmpty) return;
     state = [...state, ...contracts];
     _persistToStorage();
-    for (final c in contracts) {
-      if (c.status != 'DRAFT') _syncCreateToBackend(c);
-    }
+    _syncBulkCreateToBackend(contracts);
     _emitNotif(
       title: '${contracts.length} Lease Contracts Imported',
       message:
@@ -656,6 +770,7 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
     DateTime? terminationDate,
     String? terminationReason,
     double? terminationGainLoss,
+    double terminationPenalty = 0.0,
     List<Map<String, dynamic>>? terminationJournalEntries,
   }) {
     state = state.map((c) {
@@ -726,14 +841,16 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
             'period': keptRows.length + 1,
             'date': termIso,
             'openingBalance': lastClosingLiab,
-            'payment': 0.0,
+            'payment': terminationPenalty,
             'interest': 0.0,
             'principalReduction': lastClosingLiab,
             'closingBalance': 0.0,
             'openingRou': lastClosingRou,
             'depreciation': 0.0,
             'closingRou': 0.0,
-            'gainLossOnTermination': terminationGainLoss ?? (lastClosingLiab - lastClosingRou),
+            'gainLossOnTermination':
+                terminationGainLoss ??
+                (lastClosingLiab - lastClosingRou - terminationPenalty),
             'isTerminationRow': true,
           };
 
@@ -745,6 +862,7 @@ class LeaseContractsNotifier extends StateNotifier<List<LeaseContractModel>> {
           terminationDate: terminationDate,
           terminationReason: terminationReason,
           terminationGainLoss: terminationGainLoss,
+          terminationPenalty: terminationPenalty,
           terminationJournalEntries: terminationJournalEntries,
           schedule: updatedSchedule,
         );

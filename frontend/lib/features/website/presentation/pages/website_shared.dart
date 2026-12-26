@@ -9,8 +9,13 @@ String get _websiteApiBase => apiBaseUrl;
 /// Responsive top navigation bar shared across Landing, Pricing, and About pages.
 class WebsiteNavBar extends StatelessWidget {
   final String activeRoute;
+  final VoidCallback? onUserJourneyTap;
 
-  const WebsiteNavBar({super.key, required this.activeRoute});
+  const WebsiteNavBar({
+    super.key,
+    required this.activeRoute,
+    this.onUserJourneyTap,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -66,19 +71,38 @@ class WebsiteNavBar extends StatelessWidget {
                 Row(
                   children: [
                     _navLink(context, 'Platform', '/', activeRoute == '/'),
-                    const SizedBox(width: 28),
+                    const SizedBox(width: 24),
+                    InkWell(
+                      onTap: onUserJourneyTap ?? () => context.go('/?section=journey'),
+                      child: const Text(
+                        'User Journey',
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF475569),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 24),
                     _navLink(
                       context,
                       'Pricing',
                       '/pricing',
                       activeRoute == '/pricing',
                     ),
-                    const SizedBox(width: 28),
+                    const SizedBox(width: 24),
                     _navLink(
                       context,
                       'About & Standards',
                       '/about',
                       activeRoute == '/about',
+                    ),
+                    const SizedBox(width: 24),
+                    _navLink(
+                      context,
+                      'Contact',
+                      '/contact',
+                      activeRoute == '/contact',
                     ),
                   ],
                 ),
@@ -134,16 +158,30 @@ class WebsiteNavBar extends StatelessWidget {
                       onSelected: (val) {
                         if (val == 'demo') {
                           showDemoRequestDialog(context, source: 'mobile_menu');
+                        } else if (val == 'journey') {
+                          if (onUserJourneyTap != null) {
+                            onUserJourneyTap!();
+                          } else {
+                            context.go('/?section=journey');
+                          }
                         } else {
                           context.go(val);
                         }
                       },
                       itemBuilder: (_) => const [
                         PopupMenuItem(value: '/', child: Text('Platform Home')),
+                        PopupMenuItem(
+                          value: 'journey',
+                          child: Text('User Journey Guide'),
+                        ),
                         PopupMenuItem(value: '/pricing', child: Text('Pricing')),
                         PopupMenuItem(
                           value: '/about',
                           child: Text('About & Standards'),
+                        ),
+                        PopupMenuItem(
+                          value: '/contact',
+                          child: Text('Contact'),
                         ),
                         PopupMenuItem(
                           value: 'demo',
@@ -232,30 +270,11 @@ class WebsiteFooter extends StatelessWidget {
                 spacing: 20,
                 runSpacing: 8,
                 children: [
+                  _footerBtn('Privacy Policy', () => context.go('/privacy')),
+                  _footerBtn('Terms of Service', () => context.go('/terms')),
+                  _footerBtn('Contact Us', () => context.go('/contact')),
                   _footerBtn(
-                    'Privacy Policy (DPDP)',
-                    () => _showLegalDialog(
-                      context,
-                      'Privacy Policy (India DPDP Act 2023 Aligned)',
-                      '1. Data Ownership: All lease agreements, schedules, financial disclosures, and journal entries entered into Fintools belong exclusively to your legal entity.\n\n'
-                          '2. Tenant Isolation: Each organisation workspace is logically scoped by tenantId across all database queries and exports.\n\n'
-                          '3. Purpose Limitation: We process work email, organisation metadata, and lease financial parameters solely to deliver Ind AS 116 / IFRS 16 calculations, audit logs, and GST billing.\n\n'
-                          '4. Retention & Deletion: Customers may export all schedules/working papers in Excel/CSV format at any time and request full workspace deletion upon termination.',
-                    ),
-                  ),
-                  _footerBtn(
-                    'Terms of Service',
-                    () => _showLegalDialog(
-                      context,
-                      'Terms of Service & Accounting Disclaimer',
-                      '1. Software Tooling: Fintools provides automated calculation schedules, disclosure summaries, and journal templates aligned with Ind AS 116 and IFRS 16.\n\n'
-                          '2. Professional Judgment: Management and statutory auditors remain responsible for lease classification judgments, IBR determination, renewal probability assessments, and final financial statement sign-off.\n\n'
-                          '3. Billing & GST: Paid plans are billed monthly or annually in INR plus applicable 18% GST. Annual Purchase Orders and CA firm multi-entity licenses are supported.\n\n'
-                          '4. Availability & Support: Production workspaces include scheduled backups and priority email/call support during Indian statutory audit quarters.',
-                    ),
-                  ),
-                  _footerBtn(
-                    'Contact / Request Pilot',
+                    'Book Live Demo',
                     () => showDemoRequestDialog(context, source: 'footer'),
                   ),
                 ],
@@ -276,34 +295,6 @@ class WebsiteFooter extends StatelessWidget {
       ),
     );
   }
-}
-
-void _showLegalDialog(BuildContext context, String title, String body) {
-  showDialog(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text(title, style: const TextStyle(fontSize: 18)),
-      content: SizedBox(
-        width: 520,
-        child: SingleChildScrollView(
-          child: Text(
-            body,
-            style: const TextStyle(
-              fontSize: 14,
-              color: Color(0xFF334155),
-              height: 1.6,
-            ),
-          ),
-        ),
-      ),
-      actions: [
-        ElevatedButton(
-          onPressed: () => Navigator.pop(ctx),
-          child: const Text('Close'),
-        ),
-      ],
-    ),
-  );
 }
 
 /// Interactive Lead Capture / Book Demo Modal wired to `POST /api/leads`.

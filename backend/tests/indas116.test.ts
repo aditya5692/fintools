@@ -934,10 +934,12 @@ test('20. 200+ Lease 2-Sheet Smart Excel Template -> Parse -> Bulk Calculate Rou
     });
     assert.equal(parseRes.statusCode, 200);
     const parsed = parseRes.json();
-    assert.equal(parsed.count, 3);
+    assert.equal(parsed.count, 5);
     assert.equal(parsed.slabCount, 4);
     assert.equal(parsed.warnings.length, 0);
     assert.equal(parsed.leases[0].rentSlabs.length, 4);
+    assert.equal(parsed.leases[3].applyShortTermExemption, true);
+    assert.equal(parsed.leases[4].applyLowValueExemption, true);
 
     // 20c. Bulk calculate all parsed leases
     const calcRes = await app.inject({
@@ -947,7 +949,13 @@ test('20. 200+ Lease 2-Sheet Smart Excel Template -> Parse -> Bulk Calculate Rou
     });
     assert.equal(calcRes.statusCode, 200);
     const calcBody = calcRes.json();
-    assert.equal(calcBody.count, 3);
+    assert.equal(calcBody.count, 5);
+    assert.equal(calcBody.results[3].isExempt, true);
+    assert.equal(calcBody.results[3].exemptionType, 'SHORT_TERM');
+    assert.equal(calcBody.results[3].initialLiability, 0);
+    assert.equal(calcBody.results[4].isExempt, true);
+    assert.equal(calcBody.results[4].exemptionType, 'LOW_VALUE');
+    assert.equal(calcBody.results[4].initialLiability, 0);
 
     const multiSlab = calcBody.results[0];
     assert.equal(multiSlab.status, 'success');
@@ -1289,6 +1297,23 @@ test('23. 100% Parity Between Disclosures & Reports API and Excel Disclosures Pa
         },
     })).json().data;
 
+    // 3b. Exempt Low-Value Asset Lease (24 months with 2 rent-free months -> tests Ind AS 116.6 Straight-Line + Prepaid/(Accrued)!)
+    const lvCalc = (await app.inject({
+        method: 'POST',
+        url: '/api/leases/calculate',
+        payload: {
+            title: 'Low-Value Office Laptops',
+            commencementDate: '01-04-2026',
+            leaseTermMonths: 24,
+            monthlyPayment: 12000,
+            initialDiscountRate: 9,
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'END',
+            rentFreePeriods: 2,
+            applyLowValueExemption: true,
+        },
+    })).json().data;
+
     // 4. Future Uncommenced Vehicle Lease (commences 2027-06-01)
     const futCalc = (await app.inject({
         method: 'POST',
@@ -1356,6 +1381,24 @@ test('23. 100% Parity Between Disclosures & Reports API and Excel Disclosures Pa
             isExempt: true,
             exemptionType: 'SHORT_TERM',
             schedule: exCalc.schedule,
+        },
+        {
+            id: 'LSE-LV-3B',
+            title: 'Low-Value Office Laptops',
+            scope: 'EQUIPMENT',
+            status: 'ACTIVE',
+            commencementDate: '2026-04-01',
+            paymentFrequency: 'MONTHLY',
+            paymentTiming: 'END',
+            ibrType: 'ANNUALISED',
+            termMonths: 24,
+            monthlyPayment: 12000,
+            discountRate: 9,
+            initialLiability: 0,
+            initialROU: 0,
+            isExempt: true,
+            exemptionType: 'LOW_VALUE',
+            schedule: lvCalc.schedule,
         },
         {
             id: 'LSE-FUT-4',
@@ -1452,6 +1495,7 @@ test('23. 100% Parity Between Disclosures & Reports API and Excel Disclosures Pa
     assertParity('Interest Expense on Lease Liabilities', repCum.totalInterestForPeriod, repBeg.totalInterestForPeriod, repCur.totalInterestForPeriod);
     assertParity('Depreciation Expense on Right-of-Use Assets', repCum.totalDepreciationForPeriod, repBeg.totalDepreciationForPeriod, repCur.totalDepreciationForPeriod);
     assertParity('Expense relating to Short-Term Leases', repCum.totalShortTermLeaseExpense, repBeg.totalShortTermLeaseExpense, repCur.totalShortTermLeaseExpense);
+    assertParity('Expense relating to Low-Value Asset Leases', repCum.totalLowValueLeaseExpense, repBeg.totalLowValueLeaseExpense, repCur.totalLowValueLeaseExpense);
     assertParity('Gain / (Loss) on Early Lease Termination', repCum.totalGainLossOnTermination, repBeg.totalGainLossOnTermination, repCur.totalGainLossOnTermination);
     assertParity('Total Cash Outflow for Leases (Ind AS 116.53(g))', repCum.cashFlowDisclosure.totalCashOutflowForLeases, repBeg.cashFlowDisclosure.totalCashOutflowForLeases, repCur.cashFlowDisclosure.totalCashOutflowForLeases);
     assertParity('Principal Paid — Financing Activities (Ind AS 7)', repCum.cashFlowDisclosure.principalPaidFinancing, repBeg.cashFlowDisclosure.principalPaidFinancing, repCur.cashFlowDisclosure.principalPaidFinancing);
@@ -1462,16 +1506,279 @@ test('23. 100% Parity Between Disclosures & Reports API and Excel Disclosures Pa
     assertParity('Gross Deferred Tax Liability (Closing ROU × Tax Rate)', repCum.totalDeferredTaxLiability, repBeg.totalDeferredTaxLiability, repCum.totalDeferredTaxLiability - repBeg.totalDeferredTaxLiability);
     assertParity('Net Temporary Timing Difference (Closing Liab − Closing ROU)', repCum.totalTemporaryTimingDifference, repBeg.totalTemporaryTimingDifference, repCum.totalTemporaryTimingDifference - repBeg.totalTemporaryTimingDifference);
 
-    // Verify Weighted Averages, Asset Class Roll-Forward, Lease-wise Breakdown, and 0.00 Reconciliation Checks
+    // Verify Weighted Averages & 0.00 Reconciliation Checks on clean 5-col Disclosures tab
     assert.ok(rowByLabel.has('Weighted Average Remaining Lease Term (Years)'));
     assert.ok(rowByLabel.has('Weighted Average Discount Rate / IBR (% p.a.)'));
-    assert.ok(rowByLabel.has('8. ROU Asset Roll-Forward by Asset Class (Current Period — Ind AS 116.53 / Schedule III)'));
-    assert.ok(rowByLabel.has('9. Lease-wise Period Breakdown (Current Period)'));
-    assert.ok(rowByLabel.has('TOTAL ROU BY ASSET CLASS'));
-    assert.ok(rowByLabel.has('TOTAL PORTFOLIO'));
-
     assertParity('ROU Reconciliation Check (vs. Balance Sheet)', 0, 0, 0);
     assertParity('Liability Reconciliation Check (vs. Balance Sheet)', 0, 0, 0);
+
+    // Verify Short-Term & Low-Value Exempt Lease tabs use proper Straight-Line (Ind AS 116.6) formulas & NO negative Liability!
+    const stTab = wb.worksheets.find(w => w.name.includes('LSE-EX-3'))!;
+    const lvTab = wb.worksheets.find(w => w.name.includes('LSE-LV-3B'))!;
+    assert.ok(stTab && lvTab, 'Short-Term and Low-Value exempt tabs must exist');
+    assert.equal(stTab.getCell('E10').value, 'Straight-Line Expense (P&L)');
+    const lvExpFormula = (lvTab.getCell('E11').value as any)?.formula as string;
+    assert.ok(lvExpFormula && lvExpFormula.includes('SUM($D$11:$D$34)/COUNTA($B$11:$B$34)'), `Expected Straight-Line formula on Low-Value tab, got: ${lvExpFormula}`);
+    // Low-Value lease: 22 paid months * 12,000 = 264,000 / 24 = 11,000/mo straight-line; end cumulative prepaid/accrued = 0
+    assert.equal(numVal(lvTab.getCell('E11').value), 11000);
+    assert.equal(numVal(lvTab.getCell('G34').value), 0);
+    // Disclosures Short-Term & Low-Value rows must be live cross-sheet SUM formulas referencing Col E of exempt tabs
+    const stDiscCell = rowByLabel.get('Expense relating to Short-Term Leases')!.getCell(3).value as any;
+    const lvDiscCell = rowByLabel.get('Expense relating to Low-Value Asset Leases')!.getCell(3).value as any;
+    assert.ok(stDiscCell?.formula && stDiscCell.formula.includes('!E11:'), `Short-Term disclosure should link live to exempt tab Col E: ${JSON.stringify(stDiscCell)}`);
+    assert.ok(lvDiscCell?.formula && lvDiscCell.formula.includes('!E11:'), `Low-Value disclosure should link live to exempt tab Col E: ${JSON.stringify(lvDiscCell)}`);
+
+    // Verify dedicated clean 'Breakdown Schedules' tab has Asset-Class Roll-Forward & Lease-wise Breakdown
+    const bdTab = wb.getWorksheet('Breakdown Schedules')!;
+    assert.ok(bdTab, 'Breakdown Schedules tab must exist');
+    const bdLabels = new Set<string>();
+    bdTab.eachRow(row => {
+        const lbl = String(row.getCell(2).value || '').trim();
+        if (lbl) bdLabels.add(lbl);
+    });
+    assert.ok(bdLabels.has('A. ROU Asset Roll-Forward by Asset Class (Current Period — Ind AS 116.53 / Schedule III)'));
+    assert.ok(bdLabels.has('B. Lease-wise Period Breakdown (Current Period)'));
+    assert.ok(bdLabels.has('TOTAL ROU BY ASSET CLASS'));
+    assert.ok(bdLabels.has('TOTAL PORTFOLIO'));
+
+    await app.close();
+});
+
+test('24. Platform Audit Verification: RBAC Guards, Partial Scope Reduction, Same-Month Termination & 160-Lease Enterprise Export', async () => {
+    const app = buildServer();
+
+    // 24a. RBAC: VIEWER is blocked (403) on mutating routes; tenant ADMIN is blocked on /api/admin/overview; SUPERADMIN passes
+    const viewerCreate = await app.inject({
+        method: 'POST',
+        url: '/api/leases',
+        headers: { 'x-dev-role': 'VIEWER' },
+        payload: { title: 'Blocked', leaseTermMonths: 12, monthlyPayment: 10000, initialDiscountRate: 8 },
+    });
+    assert.equal(viewerCreate.statusCode, 403);
+
+    const viewerProfile = await app.inject({
+        method: 'PUT',
+        url: '/api/profile',
+        headers: { 'x-dev-role': 'VIEWER' },
+        payload: { companyName: 'Hacked Corp' },
+    });
+    assert.equal(viewerProfile.statusCode, 403);
+
+    const adminOverviewBlocked = await app.inject({
+        method: 'GET',
+        url: '/api/admin/overview',
+        headers: { 'x-dev-role': 'ADMIN' },
+    });
+    assert.equal(adminOverviewBlocked.statusCode, 403);
+
+    const superOverviewOk = await app.inject({
+        method: 'GET',
+        url: '/api/admin/overview',
+        headers: { 'x-dev-role': 'SUPERADMIN' },
+    });
+    assert.equal(superOverviewOk.statusCode, 200);
+
+    // 24b. Partial scope reduction returns true pre-derecognition preModificationLiability & exact net rouAdjustment
+    const cfs = Array(36).fill(100000);
+    const pv = calculatePresentValue(cfs, 9, 12, 'END', 'ANNUALISED');
+    const sched = generateAmortizationSchedule(pv, pv, cfs, 9, 12, '2025-04-01', 'END', 'ANNUALISED');
+    const expectedPreLiab = sched[12].openingLiability.toNumber();
+    const expectedPreRou = sched[12].openingRou.toNumber();
+    const scopeMod = processLeaseModification(13, sched, Array(24).fill(50000), 10, 12, 0.5, 0, 'END', 'ANNUALISED');
+    assert.ok(Math.abs(scopeMod.preModificationLiability.toNumber() - expectedPreLiab) < 0.01);
+    assert.ok(Math.abs(scopeMod.preModificationRou.toNumber() - expectedPreRou) < 0.01);
+    assert.ok(Math.abs(scopeMod.preModificationRou.plus(scopeMod.rouAdjustment).toNumber() - scopeMod.newRou.toNumber()) < 0.01);
+    assert.ok(Math.abs(scopeMod.preModificationLiability.plus(scopeMod.liabilityAdjustment).toNumber() - scopeMod.newLiability.toNumber()) < 0.01);
+
+    // 24c. Same-month termination does NOT double-count Opening/Closing in Consolidated Schedule
+    const sameMonthSched = [
+        ...sched.slice(0, 6).map(r => ({
+            period: r.period,
+            date: r.date,
+            openingBalance: r.openingLiability.toNumber(),
+            payment: r.payment.toNumber(),
+            interest: r.interestExpense.toNumber(),
+            principalReduction: r.principalReduction.toNumber(),
+            closingBalance: r.closingLiability.toNumber(),
+            openingRou: r.openingRou.toNumber(),
+            depreciation: r.depreciationExpense.toNumber(),
+            closingRou: r.closingRou.toNumber(),
+        })),
+        {
+            period: 7,
+            date: sched[5].date, // Same YYYY-MM as Period 6!
+            openingBalance: sched[5].closingLiability.toNumber(),
+            payment: 50000,
+            interest: 0,
+            principalReduction: sched[5].closingLiability.toNumber(),
+            closingBalance: 0,
+            openingRou: sched[5].closingRou.toNumber(),
+            depreciation: 0,
+            closingRou: 0,
+            isTerminationRow: true,
+        },
+    ];
+    const smRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/portfolio-export',
+        payload: {
+            reportingDate: '2026-03-31',
+            leases: [{
+                id: 'SM-1',
+                title: 'Same Month Term Lease',
+                commencementDate: '2025-04-01',
+                termMonths: 36,
+                monthlyPayment: 100000,
+                discountRate: 9,
+                initialLiability: pv.toNumber(),
+                initialROU: pv.toNumber(),
+                status: 'TERMINATED',
+                terminationDate: sched[5].date,
+                schedule: sameMonthSched,
+            }],
+        },
+    });
+    assert.equal(smRes.statusCode, 200);
+    const smWb = new ExcelJS.Workbook();
+    await smWb.xlsx.load(smRes.rawPayload as any);
+    const smCons = smWb.getWorksheet('Consolidated Schedule')!;
+    // Row 11 is Month 6 (2025-09, where both P6 and Termination fall): Opening must equal P6 opening (NOT P6 + Term!), Closing must equal 0
+    const cellNum = (v: any) => (v && typeof v === 'object' ? Number(v.result ?? 0) : Number(v ?? 0));
+    const row6Opening = cellNum(smCons.getCell('C11').value);
+    const row6Closing = cellNum(smCons.getCell('G11').value);
+    assert.ok(Math.abs(row6Opening - sched[5].openingLiability.toNumber()) < 0.1, `Expected P6 opening ${sched[5].openingLiability.toNumber()}, got ${row6Opening}`);
+    assert.equal(Math.round(row6Closing), 0, `Same-month termination Closing must be 0, got ${row6Closing}`);
+
+    // 24d. Enterprise Compact Export (>150 leases) succeeds cleanly with 3 sheets
+    const bulk160 = Array.from({ length: 160 }, (_, idx) => ({
+        id: `ENT-${idx + 1}`,
+        title: `Enterprise Branch ${idx + 1}`,
+        scope: 'PROPERTY',
+        commencementDate: '2025-04-01',
+        termMonths: 12,
+        monthlyPayment: 50000,
+        discountRate: 8.5,
+        initialLiability: 573000,
+        initialROU: 573000,
+        schedule: sameMonthSched.slice(0, 3),
+    }));
+    const entRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/portfolio-export',
+        payload: { reportingDate: '2026-03-31', leases: bulk160 },
+    });
+    assert.equal(entRes.statusCode, 200);
+    const entWb = new ExcelJS.Workbook();
+    await entWb.xlsx.load(entRes.rawPayload as any);
+    assert.equal(entWb.worksheets.length, 3);
+    assert.ok(entWb.getWorksheet('Lead Sheet'));
+    assert.ok(entWb.getWorksheet('Disclosures (Ind AS 116)'));
+    assert.ok(entWb.getWorksheet('All_Lease_Schedules'));
+
+    // 24e. Load Balancer Readiness Probe (/api/ready), X-Instance-Id & Graceful Shutdown Draining (503)
+    const healthRes = await app.inject({ method: 'GET', url: '/api/health' });
+    assert.equal(healthRes.statusCode, 200);
+    assert.ok(healthRes.headers['x-instance-id'], 'X-Instance-Id header must be present');
+    assert.ok(healthRes.headers['x-request-id'], 'X-Request-Id header must be present');
+
+    const readyRes = await app.inject({ method: 'GET', url: '/api/ready' });
+    assert.equal(readyRes.statusCode, 200);
+    assert.equal(readyRes.json().status, 'ready');
+
+    (app as any).markShuttingDown();
+    const drainingRes = await app.inject({ method: 'GET', url: '/api/ready' });
+    assert.equal(drainingRes.statusCode, 503);
+    assert.equal(drainingRes.json().status, 'draining');
+
+    await app.close();
+});
+
+test('25. Ind AS 118 / IFRS 18 Presentation: Operating vs Financing Categories, Audited MPM EBITDA Bridge & Excel Tab', async () => {
+    const app = buildServer();
+    const cfs = Array(36).fill(100000);
+    const pv = calculatePresentValue(cfs, 9, 12, 'END', 'ANNUALISED');
+    const sched = generateAmortizationSchedule(pv, pv, cfs, 9, 12, '2026-04-01', 'END', 'ANNUALISED').map(r => ({
+        period: r.period,
+        date: r.date,
+        openingBalance: r.openingLiability.toNumber(),
+        payment: r.payment.toNumber(),
+        interest: r.interestExpense.toNumber(),
+        principalReduction: r.principalReduction.toNumber(),
+        closingBalance: r.closingLiability.toNumber(),
+        openingRou: r.openingRou.toNumber(),
+        depreciation: r.depreciationExpense.toNumber(),
+        closingRou: r.closingRou.toNumber(),
+    }));
+
+    const repRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/reporting',
+        payload: {
+            periodStartDate: '2026-04-01',
+            reportingDate: '2027-03-31',
+            taxRate: 25,
+            leases: [{
+                id: 'I118-1',
+                title: 'Corporate HQ Office',
+                scope: 'PROPERTY',
+                commencementDate: '2026-04-01',
+                termMonths: 36,
+                monthlyPayment: 100000,
+                discountRate: 9,
+                initialLiability: pv.toNumber(),
+                initialROU: pv.toNumber(),
+                schedule: sched,
+            }],
+        },
+    });
+    assert.equal(repRes.statusCode, 200);
+    const summary = repRes.json().data.summary;
+    const p118 = summary.indAs118Presentation;
+    assert.ok(p118, 'indAs118Presentation must be present on ReportingSummary');
+    assert.equal(p118.operatingCategory.rouDepreciationExpense, summary.totalDepreciationForPeriod);
+    assert.equal(p118.financingCategory.leaseLiabilityInterestExpense, summary.totalInterestForPeriod);
+    assert.equal(p118.financingCategory.netFinancingImpact, -summary.totalInterestForPeriod);
+    // MPM Bridge = ROU Dep - Cash Rent Paid (since no mod/term gain)
+    const expectedMpm = Number((summary.totalDepreciationForPeriod - summary.totalPaymentForPeriod).toFixed(2));
+    assert.ok(Math.abs(p118.mpmLeaseEbitdaBridge.netOperatingProfitToPreIndAs116EbitdaAdjust - expectedMpm) < 0.02);
+    assert.ok(Math.abs(p118.mpmLeaseEbitdaBridge.estimatedTaxEffectOnBridge - Number((expectedMpm * 0.25).toFixed(2))) < 0.02);
+    assert.ok(p118.cashFlowClassification.startingSubtotal.includes('Operating Profit'));
+
+    // Verify dedicated 'Ind AS 118 (IFRS 18)' Excel tab in Audit Pack
+    const xlsRes = await app.inject({
+        method: 'POST',
+        url: '/api/leases/portfolio-export',
+        payload: {
+            periodStartDate: '2026-04-01',
+            reportingDate: '2027-03-31',
+            taxRate: 25,
+            leases: [{
+                id: 'I118-1',
+                title: 'Corporate HQ Office',
+                scope: 'PROPERTY',
+                commencementDate: '2026-04-01',
+                termMonths: 36,
+                monthlyPayment: 100000,
+                discountRate: 9,
+                initialLiability: pv.toNumber(),
+                initialROU: pv.toNumber(),
+                schedule: sched,
+            }],
+        },
+    });
+    assert.equal(xlsRes.statusCode, 200);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(xlsRes.rawPayload as any);
+    const tab118 = wb.getWorksheet('Ind AS 118 (IFRS 18)')!;
+    assert.ok(tab118, 'Ind AS 118 (IFRS 18) worksheet must exist');
+    const labels = new Set<string>();
+    tab118.eachRow(r => {
+        const t = String(r.getCell(2).value || '').trim();
+        if (t) labels.add(t);
+    });
+    assert.ok(labels.has('Net Lease Impact in OPERATING PROFIT'));
+    assert.ok(labels.has('Net Lease Impact in FINANCING CATEGORY'));
+    assert.ok(labels.has('Net Lease Bridge (Operating Profit → Pre-Ind AS 116 EBITDA)'));
 
     await app.close();
 });

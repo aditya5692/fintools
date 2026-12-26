@@ -2,22 +2,45 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
+import '../../../../core/theme/app_theme.dart';
 import '../../../../core/widgets/responsive_widgets.dart';
+import '../widgets/user_journey_section.dart';
 import 'website_shared.dart';
 
 class LandingPage extends StatefulWidget {
-  const LandingPage({super.key});
+  final String? initialSection;
+  const LandingPage({super.key, this.initialSection});
 
   @override
   State<LandingPage> createState() => _LandingPageState();
 }
 
 class _LandingPageState extends State<LandingPage> {
+  final GlobalKey _userJourneyKey = GlobalKey();
   // Interactive Hero Ind AS 116 / IFRS 16 Quick Calculator State
   double _monthlyRent = 250000; // ₹2.5L/month
   int _termYears = 5;
   double _ibrPercent = 9.5;
   bool _payAtBeginning = true;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialSection == 'journey') {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToUserJourney());
+    }
+  }
+
+  void _scrollToUserJourney() {
+    final ctx = _userJourneyKey.currentContext;
+    if (ctx != null) {
+      Scrollable.ensureVisible(
+        ctx,
+        duration: const Duration(milliseconds: 550),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
 
   final _inrFmt = NumberFormat.currency(
     locale: 'en_IN',
@@ -82,10 +105,15 @@ class _LandingPageState extends State<LandingPage> {
       body: SingleChildScrollView(
         child: Column(
           children: [
-            const WebsiteNavBar(activeRoute: '/'),
+            WebsiteNavBar(
+              activeRoute: '/',
+              onUserJourneyTap: _scrollToUserJourney,
+            ),
             _buildHeroSection(context, width, hPad),
             _buildStandardsStrip(hPad),
+            _buildIndAs118CampaignSection(context, width, hPad),
             _buildHowItWorks(hPad),
+            UserJourneySection(key: _userJourneyKey),
             _buildCapabilitiesSection(hPad),
             _buildComparisonSection(hPad),
             _buildAudienceSection(hPad),
@@ -116,7 +144,7 @@ class _LandingPageState extends State<LandingPage> {
             border: Border.all(color: const Color(0xFFC7D2FE)),
           ),
           child: const Text(
-            'IND AS 116 · IFRS 16 · SCHEDULE III · 2024 SLB 102A',
+            'IND AS 116 · IFRS 16 · IND AS 118 / IFRS 18 READY · SCHEDULE III',
             style: TextStyle(
               color: Color(0xFF4338CA),
               fontSize: 11.5,
@@ -182,6 +210,22 @@ class _LandingPageState extends State<LandingPage> {
                 textStyle: const TextStyle(
                   fontSize: 15,
                   fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: _scrollToUserJourney,
+              icon: const Icon(Icons.menu_book_outlined, size: 17),
+              label: const Text('Read User Journey Guide'),
+              style: TextButton.styleFrom(
+                foregroundColor: const Color(0xFF4F46E5),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 16,
+                ),
+                textStyle: const TextStyle(
+                  fontSize: 14.5,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
             ),
@@ -578,6 +622,8 @@ class _LandingPageState extends State<LandingPage> {
   Widget _buildStandardsStrip(double hPad) {
     const badges = [
       'Ind AS 116 & IFRS 16',
+      'Ind AS 118 & IFRS 18 Ready',
+      'Audited MPM EBITDA Bridge',
       'Schedule III Asset-Class ROU',
       'Ind AS 7.44A Liability Recon',
       'Ind AS 12 Gross DTA / DTL',
@@ -590,7 +636,13 @@ class _LandingPageState extends State<LandingPage> {
 
     return Container(
       width: double.infinity,
-      color: const Color(0xFF0F172A),
+      decoration: const BoxDecoration(
+        color: BrandColors.surface,
+        border: Border(
+          top: BorderSide(color: BrandColors.border),
+          bottom: BorderSide(color: BrandColors.border),
+        ),
+      ),
       padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 28),
       child: Center(
         child: ConstrainedBox(
@@ -601,13 +653,13 @@ class _LandingPageState extends State<LandingPage> {
                 'ENGINEERED AROUND VERIFIABLE INDIAN & GLOBAL ACCOUNTING STANDARDS',
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  color: Color(0xFF94A3B8),
+                  color: BrandColors.textMuted,
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                   letterSpacing: 1.0,
                 ),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 14),
               Wrap(
                 spacing: 10,
                 runSpacing: 10,
@@ -620,17 +672,170 @@ class _LandingPageState extends State<LandingPage> {
                           vertical: 7,
                         ),
                         decoration: BoxDecoration(
-                          color: Colors.white.withAlpha(14),
+                          color: BrandColors.white,
                           borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: Colors.white.withAlpha(24)),
+                          border: Border.all(color: BrandColors.border),
                         ),
                         child: Text(
                           b,
                           style: const TextStyle(
-                            color: Color(0xFFE2E8F0),
+                            color: BrandColors.textBody,
                             fontSize: 12.5,
                             fontWeight: FontWeight.w600,
                           ),
+                        ),
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ── 2B. IND AS 118 / IFRS 18 READINESS CAMPAIGN BANNER ────────────────────
+
+  Widget _buildIndAs118CampaignSection(
+    BuildContext context,
+    double width,
+    double hPad,
+  ) {
+    const pillars = [
+      (
+        Icons.category_outlined,
+        'Operating vs. Financing P&L Tagging',
+        'Automatically maps ROU depreciation, exempt rent, and mod/term P&L to Operating while isolating Lease Liability interest & FX in Financing — ready for retrospective FY 2026–27 comparatives.',
+      ),
+      (
+        Icons.analytics_outlined,
+        'Audited MPM / Pre-Ind AS 116 EBITDA Bridge',
+        'Generates the single mandatory Para 121–125 footnote reconciling Operating Profit to Pre-Ind AS 116 EBITDA with exact Para 123(c) income tax effects.',
+      ),
+      (
+        Icons.account_balance_wallet_outlined,
+        'Amended Ind AS 7 & Sublease Mismatch Guard',
+        'Enforces Operating Profit cash-flow starts, mandatory Financing classification for Lease Interest Paid, and warns intermediate lessors on B58 sublease presentation mismatches.',
+      ),
+    ];
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.symmetric(horizontal: hPad, vertical: 56),
+      decoration: const BoxDecoration(
+        gradient: BrandColors.heroDarkGradient,
+      ),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 1200),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 12,
+                runSpacing: 10,
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: BrandColors.indigo.withAlpha(65),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: BrandColors.indigoLight.withAlpha(130),
+                      ),
+                    ),
+                    child: const Text(
+                      'NEW · IFRS 18 (JAN 2027) & IND AS 118 (APR 2027 · FY 26–27 COMPARATIVES)',
+                      style: TextStyle(
+                        color: Color(0xFFC7D2FE),
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.6,
+                      ),
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: () => context.go('/contact'),
+                    icon: const Icon(
+                      Icons.arrow_forward,
+                      size: 16,
+                      color: BrandColors.emeraldMint,
+                    ),
+                    label: const Text(
+                      'Book Ind AS 118 Readiness Walkthrough',
+                      style: TextStyle(
+                        color: BrandColors.emeraldMint,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              Text(
+                'Already Built for Ind AS 118 & IFRS 18 — So FY 2026–27 Comparatives Are Audit-Ready Today.',
+                style: TextStyle(
+                  fontSize: width < 600 ? 24 : 30,
+                  fontWeight: FontWeight.w800,
+                  color: BrandColors.white,
+                  height: 1.2,
+                  letterSpacing: -0.5,
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                'Ind AS 118 replaces Ind AS 1 from April 1, 2027 and requires retrospective restatement of FY 2026–27. Fintools ships native Ind AS 118 / IFRS 18 category mapping, MPM EBITDA reconciliations, and dedicated Excel working tabs out of the box.',
+                style: TextStyle(
+                  color: BrandColors.textOnDarkMuted,
+                  fontSize: 14.5,
+                  height: 1.55,
+                ),
+              ),
+              const SizedBox(height: 24),
+              ResponsiveGrid(
+                minItemWidth: 300,
+                spacing: 16,
+                runSpacing: 16,
+                children: pillars
+                    .map(
+                      (p) => Container(
+                        padding: const EdgeInsets.all(20),
+                        decoration: BoxDecoration(
+                          color: BrandColors.white.withAlpha(14),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: BrandColors.indigoLight.withAlpha(65),
+                          ),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(p.$1, color: BrandColors.indigoLight, size: 22),
+                            const SizedBox(height: 12),
+                            Text(
+                              p.$2,
+                              style: const TextStyle(
+                                color: BrandColors.white,
+                                fontSize: 15.5,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              p.$3,
+                              style: const TextStyle(
+                                color: BrandColors.textOnDarkMuted,
+                                fontSize: 13,
+                                height: 1.5,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     )
@@ -932,7 +1137,7 @@ class _LandingPageState extends State<LandingPage> {
       ),
       (
         'Multi-Entity Retail, Logistics & IT',
-        'Manage 50 to 500+ store, warehouse, vehicle, and data-centre leases with period close locks and Tally/SAP journal automation.',
+        'Manage 50 to 5,000+ store, warehouse, vehicle, and data-centre leases with period close locks, compact enterprise Excel packs, and Tally/SAP journal automation.',
         Icons.hub_outlined,
       ),
     ];
@@ -1190,7 +1395,7 @@ class _LandingPageState extends State<LandingPage> {
               ),
               const SizedBox(height: 10),
               const Text(
-                'The same audit-grade engine for a 5-lease startup and a 500-lease listed group. You only pay for the scale and controls you need.',
+                'The same audit-grade engine for a 5-lease startup and a 5,000-lease listed group. You only pay for the scale and controls you need.',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 15, color: Color(0xFF64748B)),
               ),

@@ -1,3 +1,4 @@
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -23,13 +24,21 @@ void main() async {
     try {
       await Firebase.initializeApp(options: options);
       _firebaseInitialized = true;
+      // Wait for Firebase Auth to restore any existing IndexedDB/localStorage session
+      // BEFORE GoRouter runs its initial redirect — prevents logout flicker on page refresh.
+      try {
+        await FirebaseAuth.instance
+            .authStateChanges()
+            .first
+            .timeout(const Duration(seconds: 2));
+      } catch (_) {}
     } catch (e) {
       debugPrint('Firebase initialization error: $e');
       _firebaseInitialized = false;
     }
   } else {
     debugPrint(
-      'Firebase stub detected — running in fast local workspace mode without external Firebase waits.',
+      'Firebase stub detected — running in local workspace mode with browser session retention.',
     );
   }
 
@@ -44,7 +53,7 @@ class LeaseSaaSApp extends ConsumerWidget {
     final router = ref.watch(appRouterProvider);
 
     return MaterialApp.router(
-      title: 'Fintools — Ind AS 116 / IFRS 16',
+      title: 'Fintools — Ind AS 116 / IFRS 16 / Ind AS 118',
       theme: AppTheme.lightTheme,
       darkTheme: AppTheme.darkTheme,
       themeMode: ThemeMode.light,
